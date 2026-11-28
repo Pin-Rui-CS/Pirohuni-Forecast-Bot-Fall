@@ -298,6 +298,7 @@ class PageReader:
                                                engine=self.served_by or self.engine,
                                                ok=bool(text), chars=len(text), error=fetcher_error or error)
                 if not text:
+                    self._trace_page(url, "", error=fetcher_error or error or "no text")
                     if document:
                         out.append(f"## {prefix} {url}\ndocument could not be read: the fetcher: "
                                    f"{fetcher_error or error}")
@@ -311,15 +312,19 @@ class PageReader:
                 if separators_lost(text):
                     self.flattened.add(url)
                     warning = "\n" + FLATTENED_WARNING
+                self._trace_page(url, text)
                 out.append(f"## {prefix} {url} ({kind}, {len(text):,} chars of text; "
                            f"\"text\" action for all of it)\nread by: {read_by(self.method[url])}"
                            f"{warning}\ntext: {text[:700]}")
                 continue
             page = fetched[0]
-            source_ledger.record_url_event(url, source_ledger.ROLE_SCRAPED, engine=self.engine,
-                                           ok=True, chars=len(page))
+            # The method, not the agent's name: the tool column already names
+            # the agent, and the URL list should say how each page was read.
+            source_ledger.record_url_event(url, source_ledger.ROLE_SCRAPED,
+                                           engine=self.method.get(url, PLAIN_DOWNLOAD), ok=True, chars=len(page))
             self.texts[url] = visible_text(page, len(page))
             self.sources[url] = page
+            self._trace_page(url, self.texts[url], raw_chars=len(page))
             tables = extract_tables(url, page, id_prefix=f"{prefix}.T")
             self.tables.update((t.id, t) for t in tables)
             shown = [t for t in tables if all(c in t.columns for c in columns)] if columns else tables
@@ -401,24 +406,50 @@ class PageReader:
                 if fetched is None:
                     self.method.pop(url, None)
                     text, fetcher_error = await self._fetcher_text(url, free_only=True)
-                    engine = self.served_by or self.engine
-                    self.method.setdefault(url, self.served_by)
+                    # Per page, not self.served_by: pages here are read in
+                    # parallel, so the last rung any page used is not this one's.
+                    engine = self.method.get(url) or self.engine
                     if not text:
                         errors[url] = fetcher_error or error or "no text"
                         source_ledger.record_url_event(url, source_ledger.ROLE_SCRAPED, engine=engine,
                                                        ok=False, error=errors[url])
+                        self._trace_page(url, "", error=errors[url])
                         return
                 else:
                     self.sources[url] = fetched[0]
-                    text, engine = visible_text(fetched[0], len(fetched[0])), self.engine
+                    text, engine = visible_text(fetched[0], len(fetched[0])), self.method.get(url, PLAIN_DOWNLOAD)
                 source_ledger.record_url_event(url, source_ledger.ROLE_SCRAPED, engine=engine,
                                                ok=True, chars=len(text))
                 self.texts[url] = text
                 if separators_lost(text):
                     self.flattened.add(url)
+                self._trace_page(url, text, raw_chars=len(fetched[0]) if fetched is not None else None)
 
         await asyncio.gather(*(one(u) for u in dict.fromkeys(urls)))
         return errors
+
+    def _trace_page(self, url: str, text: str, *, error: str = "", raw_chars: int | None = None) -> None:
+        """Save a page or document an agent read, whole, in the run's trace
+        (stage "agent_page"), with the agent and the fetch method. Until
+        2026-11-28 only each turn's tool result was kept, which shows the
+        first 700 characters of a page, so the fact-flow audit could not see
+        what an agent read. Its own stage, not "scrape": the evolution report
+        counts scrape events and is not meant to change. Never raises."""
+        try:
+            from bot.trace import research_trace
+
+            method = self.method.get(url, "")
+            status = "failed" if not text else ("thin" if method.endswith("+thin") else "ok")
+            research_trace.emit(
+                "agent_page", url, text or (error or "(no content)"),
+                status=status, error=error,
+                meta={"agent": self.engine, "engine": method or "unknown", "read_by": read_by(method),
+                      "chars": len(text), "raw_chars": raw_chars, "flattened": url in self.flattened},
+                reads=[research_trace.ref_url(url)],
+                writes=[research_trace.ref_page(url)] if text else [],
+                kind="fetch")
+        except Exception as exc:  # noqa: BLE001 - tracing must never fail a run
+            logger.info("[page-tools] trace of %s failed: %s: %s", url, type(exc).__name__, exc)
 
     async def text(self, client: httpx.AsyncClient, url: str, start: int, today: date,
                    source: bool = False) -> str:
