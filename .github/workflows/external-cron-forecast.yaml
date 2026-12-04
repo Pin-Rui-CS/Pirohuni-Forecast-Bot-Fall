@@ -55,6 +55,15 @@ name: Forecast via external cron
         required: false
         default: true
         type: boolean
+      numeric_fable_lineup:
+        # Set 2026-12-04 from the Fable shadow trial: on 25 resolved numeric questions this
+        # line-up beat Opus 50 / Sol 25 / raw 25 by +2.6 peer points per question (95% CI
+        # +0.6 to +4.3). Binary and multiple choice keep the forecasters ticked above.
+        # Fable costs ~$0.50 per numeric call, so a numeric question costs ~$0.71 (was ~$0.30).
+        description: "Numeric/discrete only: Fable 5.2 (50%) + Opus 5.5 (25%) + the raw-research run (25%), no Sol. Off = the forecasters ticked above"
+        required: false
+        default: true
+        type: boolean
       forecaster_claude_sonnet:
         # Off by default since 2026-11-12: ~10k hidden thinking tokens per call made it
         # pricier than Opus ($0.19 vs $0.14), it was cut off on ~1 in 4 calls (each then
@@ -253,6 +262,13 @@ jobs:
           # Opus gets half the ensemble average; the other runs split the rest
           # (forecasters.base.run_weights; chosen 2026-11-03 from 105 resolved questions).
           export FORECASTER_WEIGHTS="anthropic/claude-opus-5.5=0.5"
+          # Numeric and discrete questions: their own brief forecasters and weights
+          # (bot.config NUMERIC_FORECASTER_*). The run count still comes from the
+          # forecasters ticked above, so keep those at two (with the raw run, 3 runs).
+          if [ "${NUMERIC_FABLE:-true}" = "true" ]; then
+            export NUMERIC_FORECASTER_MODELS="anthropic/claude-fable-5.2,anthropic/claude-opus-5.5"
+            export NUMERIC_FORECASTER_WEIGHTS="anthropic/claude-fable-5.2=0.5"
+          fi
           export FORECASTER_BACKUP_MODEL="openai/gpt-6-astra"
           if [ -n "$RAW_MODEL" ]; then
             export HETEROGENEOUS_RUN_ENABLED=true HETEROGENEOUS_RUN_MODEL="$RAW_MODEL"
@@ -265,7 +281,7 @@ jobs:
             echo "Note: num_runs=$DISPATCH_NUM_RUNS is ignored; the forecaster settings give $NUM_RUNS runs."
           fi
           run_args+=(--num-runs "$NUM_RUNS")
-          echo "Research models: $RESEARCH_MODELS | brief forecasters: $FORECASTER_MODELS | raw research: ${RAW_MODEL:-none} | $NUM_RUNS runs"
+          echo "Research models: $RESEARCH_MODELS | brief forecasters: $FORECASTER_MODELS | numeric: ${NUMERIC_FORECASTER_MODELS:-same} (${NUMERIC_FORECASTER_WEIGHTS:-same weights}) | raw research: ${RAW_MODEL:-none} | $NUM_RUNS runs"
 
           if [ -n "$DISPATCH_COST_LIMIT" ]; then
             run_args+=(--cost-limit "$DISPATCH_COST_LIMIT")
@@ -339,6 +355,7 @@ jobs:
           FC_GPT6_ASTRA: ${{ inputs.forecaster_gpt6_astra }}
           FC_CLAUDE_OPUS: ${{ inputs.forecaster_claude_opus }}
           FC_GPT56_SOL: ${{ inputs.forecaster_gpt56_sol }}
+          NUMERIC_FABLE: ${{ inputs.numeric_fable_lineup }}
           FC_CLAUDE_SONNET: ${{ inputs.forecaster_claude_sonnet }}
           FC_QWEN: ${{ inputs.forecaster_qwen }}
           RAW_FORECASTER: ${{ inputs.raw_research_forecaster || 'SoCLaaS DeepSeek->Qwen (free)' }}

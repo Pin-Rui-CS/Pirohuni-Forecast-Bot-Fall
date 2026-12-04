@@ -80,6 +80,15 @@ FORECASTER_BACKUP_MODEL = (os.getenv("FORECASTER_BACKUP_MODEL") or "").strip()
 # 105 resolved questions: Opus at 50% beat the equal average by ~+1.5 baseline
 # points/question on binary and ~+2 on numeric, with less spread than Opus alone.
 FORECASTER_WEIGHTS = (os.getenv("FORECASTER_WEIGHTS") or "").strip()
+# Numeric and discrete questions only: their own brief-forecaster pool and
+# weights, replacing FORECASTER_MODELS / FORECASTER_WEIGHTS for those types.
+# Empty = use the general ones. Set 2026-12-04 to Fable 50 / Opus 25 (raw run
+# 25): on 25 resolved numeric questions (13-17 Nov shadow trial, rebuilt with
+# the bot's own aggregation) it beat the Opus 50 / Sol 25 line-up by +2.56 peer
+# points per question (95% CI +0.64 to +4.34), and dropping Sol was most of the
+# gain. Binary and MC keep the general line-up: there no swap helped.
+NUMERIC_FORECASTER_MODELS = _env_list("NUMERIC_FORECASTER_MODELS", [])
+NUMERIC_FORECASTER_WEIGHTS = (os.getenv("NUMERIC_FORECASTER_WEIGHTS") or "").strip()
 
 # --- Heterogeneous ensemble run ----------------------------------------------
 # When enabled (and NUM_RUNS_PER_QUESTION >= 2), the LAST ensemble run reads the

@@ -140,6 +140,7 @@ def heterogeneous_run_setup(
     num_runs: int,
     brief_prompt: str,
     raw_prompt: str | None,
+    pool: list[str] | None = None,
 ) -> tuple[list[str] | None, list[str] | None]:
     """Swap the LAST ensemble run to the raw-research prompt on the
     heterogeneous model.
@@ -147,6 +148,7 @@ def heterogeneous_run_setup(
     Returns ``(run_prompts, models)`` for gather_forecast_runs, or
     ``(None, None)`` when the swap does not apply (disabled, no raw view, or a
     single-run ensemble — the compiled-brief run is never given up entirely).
+    ``pool``: the brief forecasters to cycle (default FORECASTER_MODELS).
     It is a swap, not an addition: N same-model runs on one brief reproduce any
     brief-level skew at full weight, so the third identical run buys almost no
     information, while a raw-input run is the only member able to catch
@@ -156,7 +158,7 @@ def heterogeneous_run_setup(
         return None, None
     run_prompts = [brief_prompt] * num_runs
     run_prompts[-1] = raw_prompt
-    models = models_for_runs(num_runs, None)
+    models = models_for_runs(num_runs, pool)
     models[-1] = HETEROGENEOUS_RUN_MODEL
     return run_prompts, models
 

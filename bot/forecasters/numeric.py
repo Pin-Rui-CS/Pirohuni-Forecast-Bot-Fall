@@ -10,6 +10,7 @@ import numpy as np
 from pydantic import BaseModel, Field, model_validator
 from scipy import stats
 
+from bot.config import NUMERIC_FORECASTER_MODELS, NUMERIC_FORECASTER_WEIGHTS
 from bot.forecasters.base import (
     RAW_RESEARCH_NOTE,
     ForecastResult,
@@ -2887,7 +2888,11 @@ async def get_numeric_gpt_prediction(
         raw_prompt, _ = build_numeric_prompt(
             question_details, f"{RAW_RESEARCH_NOTE}\n\n{raw_research}"
         )
-    run_prompts, models = heterogeneous_run_setup(num_runs, prompt, raw_prompt)
+    # Numeric/discrete may have their own brief forecasters (NUMERIC_FORECASTER_MODELS).
+    pool = list(NUMERIC_FORECASTER_MODELS) or None
+    run_prompts, models = heterogeneous_run_setup(num_runs, prompt, raw_prompt, pool)
+    if models is None:
+        models = pool   # no raw-research run: the numeric pool alone (None = default)
 
     runs = await gather_forecast_runs(
         prompt,
@@ -3128,7 +3133,8 @@ async def get_numeric_gpt_prediction(
         kept_records[i]["coarse_support_repaired"] = True
         comments[i] += f"\n\n_Post-parse repair: {note}._"
 
-    weights = run_weights([record["model"] for record in kept_records])
+    weights = run_weights([record["model"] for record in kept_records],
+                          NUMERIC_FORECASTER_WEIGHTS or None)
     aggregated = aggregate_run_cdfs(raw_cdfs, geometry["use_pmf"], weights)
 
     standardizer = NumericDistribution(
