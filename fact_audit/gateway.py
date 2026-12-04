@@ -1,7 +1,7 @@
 """One model call to the SoCLaaS gateway, to one named model, with no fallback.
 
 The auditor talks to the gateway directly instead of through the bot's client:
-  - the judge must not be the bot's model (DeepSeek, x-test-2); the bot's
+  - the auditor's model must not be the bot's (DeepSeek, x-test-2); the bot's
     client would move down SOCLAAS_MODEL_CHAIN on a failure and could land on it
   - every Fact records the model that answered, read from the reply itself
   - it is free (quota, not money); OpenRouter is never contacted
@@ -58,7 +58,7 @@ def client(timeout: float = 600) -> httpx.AsyncClient:
 
 
 async def ask(http: httpx.AsyncClient, prompt: str, *, model: str = DEFAULT_MODEL,
-              effort: str = "low", max_tokens: int = 16_000, timeout: float = 600) -> Reply:
+              effort: str = "max", max_tokens: int = 64_000, timeout: float = 1800) -> Reply:
     if model == BOT_MODEL:
         raise GatewayError("the auditor's model must differ from the bot's (DeepSeek, x-test-2)")
     spec = soclaas_models.get(model)

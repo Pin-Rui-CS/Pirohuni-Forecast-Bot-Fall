@@ -833,7 +833,7 @@ def detect_component_unit_scale(
     not an unambiguous power of ten).
 
     Detection runs on the raw components BEFORE any guardrail so that unit
-    normalisation and the width floor always operate in the same units (the
+    normalisation and the guardrails always operate in the same units (the
     raw question units). ``open_upper_bound``/``open_lower_bound`` are accepted
     for caller symmetry; the detector uses a finite window that works for both
     open and closed bounds."""
@@ -1970,25 +1970,22 @@ class NumericDistribution(BaseModel):
 #   1. per-component validation (known family, present & finite params, builds)
 #   2. self-consistency check (stated 90% CI vs the params' actual CI) — warn
 #   3. weight normalisation, dropping negligible components, cap at MAX
-#   4. minimum-width floor — makes interpolation-style spikes impossible
+#   4. a warning (no change) for a component narrower than a tenth of a grid step
 #   5. merge of near-duplicate same-family humps (spurious multimodality)
 #   6. a broad-normal fallback if nothing survives
 # ---------------------------------------------------------------------------
 
-# Anti-spike: no component may be narrower than MIN_SCALE_BINS grid cells (or
-# MIN_SCALE_RANGE_FLOOR of the range, whichever is larger) -- enough to stop a
-# unit slip (sd 0.01 on a range of millions) from making a needle. The per-cell
-# Metaculus cap itself is enforced by the final standardisation, not here.
-# This floor was 2% of the range until 2026-10-24: on Q46412 (NVDA record,
-# $39 range) it widened "the record stands at 238.96" from sd 0.15-0.5 to 0.78,
-# spreading the likeliest outcome over ~$3, half of it on impossible values.
-# MIN_SCALE_FRACTION stays as a ceiling so no question gets a WIDER floor than
-# before (a 24-outcome discrete grid would otherwise get 1.5 whole outcomes).
-MIN_SCALE_FRACTION = 0.02
-MIN_SCALE_BINS = 1.5
-MIN_SCALE_RANGE_FLOOR = 0.003
-# Absolute floor on a lognormal's log-scale spread (sigma is unitless).
-MIN_LOG_SIGMA = 0.03
+# No minimum width (removed 2026-12-05). A floor used to widen any component
+# narrower than 1.5 grid cells (2% of the range before 2026-10-24). In the month
+# before removal it fired on 8 of 462 components, none of them a unit slip, and
+# changed nothing on the resolved questions it touched; it did real harm twice,
+# widening scenarios the model meant to be narrow: Q46412 ("the record stands at
+# 238.96") and Q46505 (Opus's 35% "no snow" scenario, chance of 0 in 24% -> 11%).
+# Unit slips are fixed before this point (detect_component_unit_scale) and the
+# per-cell Metaculus cap is applied by the final standardisation, so a narrow
+# component is left as the model gave it. One far narrower than any grid cell is
+# still worth a look, so it is noted in the run record.
+NARROW_WARN_CELLS = 0.1
 # Components rated less likely than this are negligible: their weight goes to
 # the nearest kept component. Was 5% with the weight spread over every
 # component, which on Q46513 (2026-10-29) deleted an 11-seat scenario (0.9%)
@@ -2060,39 +2057,22 @@ def _check_component_ci(
         )
 
 
-def _apply_width_floor(family: str, params: dict, min_scale: float) -> dict:
-    """Clamp a component's spread up to ``min_scale`` so it can never collapse
-    into a spike. Family-specific because each family parameterises width
-    differently."""
-    q = dict(params)
-    if family == "normal":
-        key = "std" if "std" in q else "sd"
-        q[key] = max(float(q[key]), min_scale)
-    elif family in ("skew_normal", "student_t"):
-        q["scale"] = max(float(q["scale"]), min_scale)
-    elif family == "truncated_normal":
-        key = "sd" if "sd" in q else "std"
-        q[key] = max(float(q[key]), min_scale)
-    elif family in ("lognormal", "log_normal"):
-        median = float(q["median"]) if "median" in q else float(np.exp(q["mu"]))
-        # The anti-spike requirement is nominal: no component narrower than
-        # ``min_scale``, which for a lognormal means sigma >= min_scale / median.
-        # MIN_LOG_SIGMA is only the fallback for a median that cannot supply that
-        # ratio. It used to be combined with max(), which silently widened every
-        # question whose range is small next to its level -- on 45412 (range $2T
-        # around a $40.7T level) it pushed sigma 0.0042 -> 0.03, a 7x widening
-        # that pushed 41% of the run's mass off the grid and got the run dropped.
-        floor = MIN_LOG_SIGMA
-        if median > 0 and np.isfinite(median):
-            floor = min(min_scale / median, 0.5)
-        q["sigma"] = max(float(q["sigma"]), floor)
-    elif family == "gamma":
-        mean = float(q["mean"])
-        if min_scale > 0:
-            # std = mean / sqrt(shape) >= min_scale  ->  shape <= (mean/min_scale)^2
-            q["shape"] = min(float(q["shape"]), (mean / min_scale) ** 2)
-    # beta and any other family fall back to the final standardisation cap.
-    return q
+def _component_spread(family: str, params: dict) -> float | None:
+    """A component's spread in the question's units (sd-like), or None when the
+    family has no simple one. Used only to warn about very narrow components."""
+    try:
+        if family in ("normal", "truncated_normal"):
+            return float(params.get("sd", params.get("std")))
+        if family in ("skew_normal", "student_t"):
+            return float(params["scale"])
+        if family in ("lognormal", "log_normal"):
+            median = float(params["median"]) if "median" in params else float(np.exp(params["mu"]))
+            return median * float(params["sigma"])
+        if family == "gamma":
+            return float(params["mean"]) / float(np.sqrt(float(params["shape"])))
+    except (KeyError, TypeError, ValueError):
+        return None
+    return None
 
 
 def _merge_components(components: list[dict], merge_tol: float) -> list[dict]:
@@ -2157,8 +2137,6 @@ def build_mixture_spec_from_components(
     lower, upper = geometry["lower_bound"], geometry["upper_bound"]
     rng = abs(upper - lower) or 1.0
     cell = rng / max(int(geometry.get("cdf_size") or 201) - 1, 1)
-    min_scale = min(MIN_SCALE_FRACTION * rng,
-                    max(MIN_SCALE_BINS * cell, MIN_SCALE_RANGE_FLOOR * rng))
     merge_tol = COMPONENT_MERGE_FRACTION * rng
 
     clean: list[dict] = []
@@ -2217,13 +2195,13 @@ def build_mixture_spec_from_components(
         notes.append(f"folded {folded} component(s) to stay within {MAX_COMPONENTS}")
     _renormalize(kept)
 
-    # Anti-spike width floor.
+    # Very narrow components are left as given, but noted (see NARROW_WARN_CELLS).
     for comp in kept:
-        widened = _apply_width_floor(comp["family"], comp["params"], min_scale)
-        if widened != comp["params"]:
-            notes.append(f"widened component '{comp['family']}' up to the minimum scale")
-            comp["params"] = widened
-            comp["center"] = _component_center(comp["family"], widened)
+        width = _component_spread(comp["family"], comp["params"])
+        if width is not None and np.isfinite(width) and width < NARROW_WARN_CELLS * cell:
+            notes.append(f"note: component '{comp['family']}' is narrower than "
+                         f"{NARROW_WARN_CELLS:g} of a grid step (spread {width:.3g}, step {cell:.3g}); "
+                         "left as the model gave it")
 
     # Merge near-duplicate humps.
     before = len(kept)
@@ -2675,8 +2653,8 @@ def numeric_response_to_raw_cdf(
     # Normalise units BEFORE any guardrail runs. The model often expresses a
     # money/population quantity in millions while the Metaculus grid is in raw
     # units; detect that up front and rescale every component into canonical
-    # raw units. This keeps the width floor (derived from the raw question
-    # range) and the component parameters in the SAME units, so the floor can
+    # raw units. This keeps the guardrails (derived from the raw question
+    # range) and the component parameters in the SAME units, so they can
     # never be applied across a unit mismatch. The CDF is then evaluated on the
     # raw grid directly — no later x/1e6 step.
     if force_unit_scale is not None:
@@ -2746,10 +2724,10 @@ def _assert_spec_matches_components(
     agree. What it catches is a *split-brain record*, the Q44943 symptom where
     ``spec`` and ``components`` were written from different sources and the
     artifact could no longer be audited. The guardrails in
-    ``build_mixture_spec_from_components`` may drop, merge, cap and widen
+    ``build_mixture_spec_from_components`` may drop, merge and cap
     components, all of which keep every surviving centre inside the hull of the
     input centres, so the tolerance below only has to absorb the one guardrail
-    that can move a centre at all (the gamma width floor). A record that
+    that could move a centre (the gamma width floor, removed 2026-12-05). A record that
     disagrees with itself is a bug in this file, not a bad forecast: raising
     drops the single run rather than shipping something unreadable."""
     input_centers = [
