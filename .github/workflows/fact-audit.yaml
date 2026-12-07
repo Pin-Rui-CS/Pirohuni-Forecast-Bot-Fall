@@ -1,0 +1,131 @@
+name: Fact audit of a stored run
+
+# Audits one stored run (design: https://claude.ai/artifact/KrfSyqXNckjRErjZCG4UTT).
+#   v1 (no models): facts in the brief by research module, and each module's cost and time.
+#   v2: every source is cut into fixed units; three free SoCLaaS models (GLM, Qwen 3.6, GPT-OSS; not the bot's own)
+#       each mark the units that state a fact; code follows each fact through the bot's
+#       steps to the brief. The bot's own model (DeepSeek) runs apart as a reference.
+# Free: SoCLaaS calls only, never OpenRouter. It can take hours (maximum thinking), which
+# is why it runs here and not on a laptop.
+# Results: the run page summary (result.md), and the "fact-audit-<question>" artifact.
+# A job that stopped partway can be continued: give its run id as resume_from_run, and the
+# replies it saved are re-used.
+
+"on":
+  workflow_dispatch:
+    inputs:
+      question_id:
+        description: "Question id to audit (its latest stored run)"
+        required: true
+        type: string
+      run_id:
+        description: "A specific stored run id, e.g. gh-47311828050-1 (blank = the latest)"
+        required: false
+        default: ""
+        type: string
+      models:
+        description: "Auditor models (SoCLaaS ids, comma-separated; never x-test-2)"
+        required: false
+        default: "x-test-1,qwen3.6:35b,gpt-oss-120b"
+        type: string
+      reference_models:
+        description: "Reference models, reported apart (blank = none)"
+        required: false
+        default: "x-test-2"
+        type: string
+      resume_from_run:
+        description: "GitHub run id of an earlier audit of the same question to continue (blank = start fresh)"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.question_id }}
+  cancel-in-progress: false
+
+jobs:
+  fact_audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Poetry
+        uses: snok/install-poetry@v1
+        with:
+          virtualenvs-create: true
+          virtualenvs-in-project: true
+          installer-parallel: true
+
+      - name: Load cached venv
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: venv-${{ runner.os }}-${{ hashFiles('**/poetry.lock') }}
+
+      - name: Install Python dependencies (Poetry)
+        run: poetry install --no-interaction --no-root
+
+      - name: Continue an earlier audit
+        if: ${{ inputs.resume_from_run != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: fact-audit-${{ inputs.question_id }}
+          path: fact-audit
+          run-id: ${{ inputs.resume_from_run }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Version 1 - brief share by module and the module ledger
+        run: |
+          poetry run python -m fact_audit.v1 --question-ids "${QUESTION_ID}" --out fact-audit/v1
+        env:
+          PYTHONUNBUFFERED: "1"
+          QUESTION_ID: ${{ inputs.question_id }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+
+      - name: Version 2 - facts marked by several models, followed to the brief
+        run: |
+          args=(--question-id "${QUESTION_ID}" --out fact-audit/v2 --models "${MODELS}"
+                --reference-models "${REFERENCE}" --concurrency 3 --resume)
+          if [ -n "${RUN_ID}" ]; then args+=(--run-id "${RUN_ID}"); fi
+          # A crash (not a failed call: those are recorded and retried) is retried twice;
+          # --resume re-uses every reply already saved.
+          for attempt in 1 2 3; do
+            if poetry run python -m fact_audit.pilot "${args[@]}"; then break; fi
+            echo "Attempt ${attempt} stopped; continuing from the saved replies."
+            sleep 60
+          done
+        env:
+          PYTHONUNBUFFERED: "1"
+          QUESTION_ID: ${{ inputs.question_id }}
+          RUN_ID: ${{ inputs.run_id }}
+          MODELS: ${{ inputs.models }}
+          REFERENCE: ${{ inputs.reference_models }}
+          SOCLAAS_API_KEY: ${{ secrets.SOCLAAS_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+
+      - name: Result on the run page
+        if: always()
+        run: |
+          for f in fact-audit/v2/*/result.md fact-audit/v1/summary.md; do
+            if [ -f "$f" ]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; echo >> "$GITHUB_STEP_SUMMARY"; fi
+          done
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fact-audit-${{ inputs.question_id }}
+          path: |
+            fact-audit/
+            !fact-audit/**/_downloads/
+          retention-days: 90
+          if-no-files-found: warn

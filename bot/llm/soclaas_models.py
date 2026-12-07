@@ -113,6 +113,17 @@ SOCLAAS_MODELS: Final[dict[str, SoclaasModel]] = {m.model_id: m for m in (
         quota_rate=(62_117.0, 354_829.0),  # 2026-12-05
         note="Qwen 4 35B A3B; 1M-token context",
     ),
+    # GPT-OSS 120B (probe, 2026-12-07): efforts high / medium / low only ("max",
+    # "xhigh" and "none" refused); 131k-token context. Not in the chain: added as a
+    # fact-audit model, a family independent of GLM and Qwen.
+    SoclaasModel(
+        "gpt-oss-120b",
+        efforts=("high", "low"),
+        no_think_effort="low",
+        sampler={"temperature": 1, "top_p": .95, "top_k": 20},
+        quota_rate=(162_638.0, 567_638.0),  # 2026-12-07
+        note="GPT OSS 120B; 131k-token context",
+    ),
     SoclaasModel(
         "qwen3.8:27b",
         efforts=("xhigh", "medium"),
