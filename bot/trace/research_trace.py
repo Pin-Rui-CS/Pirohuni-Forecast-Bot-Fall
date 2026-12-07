@@ -47,12 +47,13 @@ _LOCK = threading.Lock()
 _STATE: dict[str, dict] = {}
 _ACTIVE, _SCOPE = context.ACTIVE, context.SCOPE  # set here, read by call_log too
 LINEAGE_VERSION = 1
-# Trace format, written to trace_meta.json. 1 = before the manifest existed
-# (no trace_meta.json); 2 = agent_page events + source_ledger.json (2026-11-28).
-TRACE_FORMAT_VERSION = 2
-SOURCE_LEDGER_FORMAT = 1
 
-_MAX_PAYLOAD_CHARS = 200_000
+# Steps are saved whole. Until 2026-12-07 each was cut at 200,000 characters,
+# which cut the brief writer's input (up to 400,000) on 53 of 61 recent runs and
+# the raw-research forecaster's input on most, so the fact audit could not tell
+# what those steps had read. This is only a guard against a runaway payload; no
+# step had come near it (the largest, the raw research view, about 400,000).
+_MAX_PAYLOAD_CHARS = 10_000_000
 _MAX_ERROR_CHARS = 500
 _MAX_REMOVED_LINES_SHOWN = 80
 _TRUNCATION_MARKER = "\n\n[research_trace: payload truncated at {cap:,} chars — original was {orig:,} chars]"
@@ -305,63 +306,6 @@ def _build_lineage_block(trace_dir, seq, stage, label, reads, writes, cuts, inpu
     return block
 
 
-def save_source_ledger(scope: str | None = None) -> None:
-    """Write the question's research log as data, ``source_ledger.json`` in the
-    trace folder: every URL event (tool, phase, role, engine, outcome, chars),
-    every query run (tool, phase, query) and every search hit (query, rank in
-    that query's results, url, title, date, score). Until 2026-11-28 this
-    existed only as the rendered table in audit.md. Call before the ledger is
-    drained. Never raises."""
-    try:
-        trace_dir = _ACTIVE.get()
-        if not trace_dir:
-            return
-        from dataclasses import asdict
-
-        from bot.trace import source_ledger
-
-        hits, ranks = [], {}
-        for hit in source_ledger.get_search_hits(scope):
-            query = getattr(hit, "query", "") or ""
-            ranks[query] = ranks.get(query, 0) + 1
-            hits.append({"query": query, "rank": ranks[query], "url": getattr(hit, "url", ""),
-                         "title": getattr(hit, "title", ""), "date": getattr(hit, "date", ""),
-                         "score": getattr(hit, "score", None)})
-        data = {
-            "format": SOURCE_LEDGER_FORMAT,
-            "url_events": [asdict(event) for event in source_ledger.get_events(scope)],
-            "queries": [{"tool": t, "phase": p, "query": q} for t, p, q in source_ledger.get_queries(scope)],
-            "search_hits": hits,
-        }
-        with open(os.path.join(trace_dir, "source_ledger.json"), "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=1, default=str)
-    except Exception as exc:  # noqa: BLE001 - tracing must never fail a run
-        logger.warning("research_trace.save_source_ledger failed: %s: %s", type(exc).__name__, exc)
-
-
-def _write_manifest(trace_dir: str, events: list[dict]) -> None:
-    """``trace_meta.json``: which version of the trace format this run has, so
-    a reader (the fact-flow audit) knows which files and fields to expect."""
-    try:
-        stages: dict[str, int] = {}
-        for event in events:
-            stages[event["stage"]] = stages.get(event["stage"], 0) + 1
-        manifest = {
-            "trace_format": TRACE_FORMAT_VERSION,
-            "lineage_version": LINEAGE_VERSION,
-            "events": len(events),
-            "events_by_stage": stages,
-            "files": {"events": "trace.jsonl",
-                      "source_ledger": "source_ledger.json"
-                      if os.path.isfile(os.path.join(trace_dir, "source_ledger.json")) else None},
-            "notes": {"agent_page": "full text of every page an agent read (2026-11-28 on)"},
-        }
-        with open(os.path.join(trace_dir, "trace_meta.json"), "w", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=1)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("research_trace manifest failed: %s: %s", type(exc).__name__, exc)
-
-
 def finalize() -> None:
     """Render evolution.md next to the question's other artifacts and release
     the trace state. Safe to call when no trace is active."""
@@ -372,8 +316,12 @@ def finalize() -> None:
         with _LOCK:
             state = _STATE.pop(trace_dir, None)
         _ACTIVE.set("")
-        if state is not None:
-            _write_manifest(trace_dir, state["events"])
+        try:
+            from bot.trace import sources
+
+            sources.forget(trace_dir)
+        except Exception:  # noqa: BLE001
+            pass
         if state is None or not state["events"]:
             return
         question_dir = os.path.dirname(trace_dir)

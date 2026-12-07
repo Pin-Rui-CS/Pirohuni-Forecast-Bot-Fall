@@ -366,8 +366,6 @@ async def forecast_individual_question(
         final_summary=result.comment,
         posted_comment=posted_comment,
     )
-    # The research log as data, for the fact-flow audit, before it is drained.
-    research_trace.save_source_ledger(scope)
     artifacts.save_audit(
         usage_yaml_table=usage_yaml_table,
         url_events=source_ledger.drain_events(scope),

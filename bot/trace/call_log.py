@@ -145,10 +145,25 @@ def _log_http(request, response, started: float, started_at: str, error: str = "
         pass
     if streamed and response is not None and not getattr(response, "is_stream_consumed", True) and not error:
         error = "stream closed before it was fully read"
-    record(service=url.hostname or "", kind=_kind(url.hostname or ""),
-           request=f"{request.method} {url.path}" + (f"?{url.query}" if url.query else ""),
+    kind = _kind(url.hostname or "")
+    request_line = f"{request.method} {url.path}" + (f"?{url.query}" if url.query else "")
+    target = _target(request)
+    record(service=url.hostname or "", kind=kind, request=request_line,
            status=status, duration_s=time.monotonic() - started, returned=size, error=error,
-           started_at=started_at, target=_target(request))
+           started_at=started_at, target=target)
+    if response is not None and kind != "model" and not streamed:
+        _save_body(response, _redact(request_line)[:400], url.hostname or "", target)
+
+
+def _save_body(response, request_line: str, service: str, target: str | None) -> None:
+    """The response body as a source snapshot (bot.trace.sources): what the
+    research received, for the fact audit. Never raises."""
+    try:
+        from bot.trace import sources
+
+        sources.http_body(response, request_line, service, target)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("call_log body save failed: %s", exc)
 
 
 def install() -> None:
@@ -233,11 +248,14 @@ def _install_requests() -> None:
                 target = str(data.get("url"))[:400] if isinstance(data, dict) and data.get("url") else None
         except Exception:  # noqa: BLE001
             pass
+        request_line = f"{request.method} {url.path}" + (f"?{url.query}" if url.query else "")
         record(service=url.hostname or "", kind=_kind(url.hostname or ""),
-               request=f"{request.method} {url.path}" + (f"?{url.query}" if url.query else ""),
+               request=request_line,
                status=response.status_code, duration_s=time.monotonic() - started,
                returned=len(response.content) if not kwargs.get("stream") else None,
                started_at=started_at, target=target)
+        if _kind(url.hostname or "") != "model" and not kwargs.get("stream"):
+            _save_body(response, _redact(request_line)[:400], url.hostname or "", target)
         return response
 
     requests.Session.send = logged_send

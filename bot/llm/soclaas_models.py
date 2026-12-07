@@ -100,11 +100,24 @@ SOCLAAS_MODELS: Final[dict[str, SoclaasModel]] = {m.model_id: m for m in (
         inline_think=("<mm:think>", "</mm:think>"),
         note="MiniMax M3.1 Flash, labelled 'Test' on SoCLaaS; 1M-token context",
     ),
+    # Qwen 4 (probe, 2026-12-05): efforts xhigh / high / low / none accepted,
+    # "max" and "medium" refused; 1M-token context. Registered but NOT in the
+    # default chain: on 2026-12-07 it failed 6 of 8 brief drafts (~226k-character
+    # prompts; replies cut off at both xhigh and low; one call streamed 57 minutes
+    # of reasoning and no answer). Re-test before using it.
+    SoclaasModel(
+        "qwen4:35b",
+        efforts=("xhigh", "low"),
+        no_think_effort="none",
+        sampler={"temperature": 1, "top_p": .95, "top_k": 20},
+        quota_rate=(62_117.0, 354_829.0),  # 2026-12-05
+        note="Qwen 4 35B A3B; 1M-token context",
+    ),
     SoclaasModel(
         "qwen3.8:27b",
         efforts=("xhigh", "medium"),
         quota_rate=(404_351.0, 2_365_332.0),
-        note="Qwen 3.8 27B; the bot's SoCLaaS model until 2026-10",
+        note="Qwen 3.8 27B; the bot's SoCLaaS model until 2026-10, now last in the chain",
     ),
     # Listed for routing and quota accounting. Their efforts are the Qwen
     # defaults and have NOT been verified on the gateway -- probe before use.

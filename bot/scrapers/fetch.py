@@ -207,7 +207,21 @@ class FetchedPage:
 
 
 async def fetch_page(url: str, policy: FetchPolicy, *, query: str = "") -> FetchedPage:
-    """Fetch one page through the full ladder (see the module docstring)."""
+    """Fetch one page through the full ladder (see the module docstring).
+
+    The text it returns is saved as a source snapshot (bot.trace.sources, route
+    "page"); the raw downloads its rungs make are not saved a second time."""
+    from bot.trace import sources
+
+    with sources.recorded_elsewhere():
+        page = await _fetch_page(url, policy, query=query)
+    status = "failed" if not page.ok else ("thin" if page.thin else "ok")
+    sources.record("page", url, page.content, status=status,
+                   meta={"engine": page.engine, **({"error": page.error[:300]} if page.error else {})})
+    return page
+
+
+async def _fetch_page(url: str, policy: FetchPolicy, *, query: str = "") -> FetchedPage:
     from dataclasses import replace
 
     from bot.scrapers.crawler.crawl import (

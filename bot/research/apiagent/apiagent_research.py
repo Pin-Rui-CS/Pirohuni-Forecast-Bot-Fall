@@ -30,7 +30,7 @@ from bot.research.apiagent import apiagent_bridge
 from bot.trace import call_log
 from bot.llm import provider as llm_provider
 from bot.trace import research_trace
-from bot.trace import source_ledger
+from bot.trace import source_ledger, sources
 from bot.llm.client import _create_chat_completion_with_retries
 from bot.llm.cost_manager import HardLimitExceededError
 
@@ -244,6 +244,11 @@ async def run_apiagent_research(
             line = _call_line(call, output)
             if line:
                 call_lines.append(line)
+            if call["name"] == "call_api":
+                sources.record("api_agent", output.get("url") or f"{output.get('api', '')} {json.dumps(call.get('args'))[:300]}",
+                               json.dumps(output, ensure_ascii=False, default=str),
+                               status="failed" if output.get("error") else "ok",
+                               meta={"api": output.get("api"), "args": call.get("args")}, content_type="application/json")
             if call["name"] == "call_api" and not output.get("error"):
                 fetched += 1
                 retrieved.append(output)
