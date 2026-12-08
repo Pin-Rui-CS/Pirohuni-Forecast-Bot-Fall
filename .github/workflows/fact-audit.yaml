@@ -24,14 +24,14 @@ name: Fact audit of a stored run
         default: ""
         type: string
       models:
-        description: "Auditor models (SoCLaaS ids, comma-separated; never x-test-2)"
+        description: "Auditor models (SoCLaaS ids, comma-separated; never deepseek-v4.1-flash, the bot's)"
         required: false
-        default: "x-test-1,qwen3.6:35b,gpt-oss-120b"
+        default: "glm-5.3-flash,qwen3.6:35b,gpt-oss-120b"
         type: string
       reference_models:
         description: "Reference models, reported apart (blank = none)"
         required: false
-        default: "x-test-2"
+        default: "deepseek-v4.1-flash"
         type: string
       resume_from_run:
         description: "GitHub run id of an earlier audit of the same question to continue (blank = start fresh)"

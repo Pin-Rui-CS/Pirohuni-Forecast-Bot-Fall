@@ -2,8 +2,8 @@
 
     python -m fact_audit.pilot --question-id 47075 --out <dir>
     python -m fact_audit.pilot --question-dir <downloaded q folder> --out <dir>
-      --models x-test-1,qwen3.6:35b,gpt-oss-120b   auditors (default: GLM, Qwen 3.6, GPT-OSS)
-      --reference-models x-test-2              the bot's own model (DeepSeek), run apart: not counted in
+      --models glm-5.3-flash,qwen3.6:35b,gpt-oss-120b auditors (default: GLM, Qwen 3.6, GPT-OSS)
+      --reference-models deepseek-v4.1-flash   the bot's own model (DeepSeek), run apart: not counted in
                                                support or agreement; reported as what it misses
       --effort max --max-tokens 64000          (default)
       --resume                                 re-use the replies a stopped run saved; call only the rest
@@ -36,6 +36,7 @@ import dotenv  # noqa: E402
 
 dotenv.load_dotenv(os.path.join(ROOT, ".env"))
 
+from bot.llm import soclaas_models  # noqa: E402
 from fact_audit import compare, follow, gateway  # noqa: E402
 from fact_audit.collect import map_run  # noqa: E402
 from fact_audit.extract import Extractor, load_saved, mark_rows  # noqa: E402
@@ -43,8 +44,8 @@ from fact_audit.units import segment  # noqa: E402
 
 # GLM, Qwen 3.6, GPT-OSS: three families. MiniMax (x-test-4) was dropped on 2026-12-07:
 # the gateway answered every request for it with Ornith 1.5, which the gateway guard refuses.
-DEFAULT_MODELS = "x-test-1,qwen3.6:35b,gpt-oss-120b"
-DEFAULT_REFERENCE = "x-test-2"                       # DeepSeek: the bot's own model
+DEFAULT_MODELS = "glm-5.3-flash,qwen3.6:35b,gpt-oss-120b"
+DEFAULT_REFERENCE = "deepseek-v4.1-flash"            # DeepSeek: the bot's own model
 
 
 def _jsonl(path: str, rows) -> None:
@@ -183,10 +184,10 @@ async def main() -> None:
     parser.add_argument("--no-extract", action="store_true")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
-    models = [m.strip() for m in args.models.split(",") if m.strip()]
-    reference = [m.strip() for m in args.reference_models.split(",") if m.strip()]
+    models = [soclaas_models.canonical(m) for m in args.models.split(",") if m.strip()]
+    reference = [soclaas_models.canonical(m) for m in args.reference_models.split(",") if m.strip()]
     if gateway.BOT_MODEL in models:
-        raise SystemExit("DeepSeek (x-test-2) is the bot's model: give it as --reference-models, not as an auditor")
+        raise SystemExit("DeepSeek (deepseek-v4.1-flash) is the bot's model: give it as --reference-models, not as an auditor")
 
     qdir = args.question_dir
     if args.question_id:

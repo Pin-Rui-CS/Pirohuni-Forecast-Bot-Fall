@@ -1,7 +1,7 @@
 """One model call to the SoCLaaS gateway, to one named model, with no fallback.
 
 The auditor talks to the gateway directly instead of through the bot's client:
-  - the auditor's model must not be the bot's (DeepSeek, x-test-2); the bot's
+  - the auditor's model must not be the bot's (DeepSeek, deepseek-v4.1-flash); the bot's
     client would move down SOCLAAS_MODEL_CHAIN on a failure and could land on it
   - every Fact records the model that answered, read from the reply itself
   - it is free (quota, not money); OpenRouter is never contacted
@@ -21,11 +21,11 @@ import httpx
 from bot.llm import soclaas_models
 
 BASE_URL = "https://soclaas-api.comp.nus.edu.sg/v1"
-BOT_MODEL = "x-test-2"      # DeepSeek: the bot's model, never the auditor's
+BOT_MODEL = "deepseek-v4.1-flash"  # DeepSeek: the bot's model, never the auditor's
 # Deepest reasoning effort each model accepts, where it is not "max" (probes:
 # gpt-oss-120b 2026-12-07, qwen4/qwen3.8 2026-12-05). "max" is mapped to it.
 DEEPEST_EFFORT = {"gpt-oss-120b": "high", "qwen4:35b": "xhigh", "qwen3.8:27b": "xhigh"}
-DEFAULT_MODEL = "x-test-1"  # GLM 5.3 Flash
+DEFAULT_MODEL = "glm-5.3-flash"  # GLM 5.3 Flash
 
 
 class GatewayError(RuntimeError):
@@ -64,8 +64,9 @@ async def ask(http: httpx.AsyncClient, prompt: str, *, model: str = DEFAULT_MODE
               effort: str = "max", max_tokens: int = 64_000, timeout: float = 1800,
               allow_bot_model: bool = False) -> Reply:
     """allow_bot_model: only for the bot's own model run as a reference, never as an auditor."""
+    model = soclaas_models.canonical(model)          # old ids (x-test-1/2) read as the real ones
     if model == BOT_MODEL and not allow_bot_model:
-        raise GatewayError("the auditor's model must differ from the bot's (DeepSeek, x-test-2)")
+        raise GatewayError("the auditor's model must differ from the bot's (DeepSeek, deepseek-v4.1-flash)")
     spec = soclaas_models.get(model)
     if effort == "max":
         effort = DEEPEST_EFFORT.get(model, "max")

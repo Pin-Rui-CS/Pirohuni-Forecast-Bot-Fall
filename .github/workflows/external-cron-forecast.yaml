@@ -365,7 +365,7 @@ jobs:
           # timeouts are parsed with int()/float()).
           # Which SoCLaaS models, in order; each falls back to the next. Swapping
           # in a new model: add it to bot/llm/soclaas_models.py, then put it first here.
-          SOCLAAS_MODEL_CHAIN: ${{ (inputs.research_models || 'soclaas') == 'soclaas-qwen-only' && 'qwen3.8:27b' || 'x-test-2,x-test-4,x-test-1,qwen3.8:27b' }}
+          SOCLAAS_MODEL_CHAIN: ${{ (inputs.research_models || 'soclaas') == 'soclaas-qwen-only' && 'qwen3.8:27b' || 'deepseek-v4.1-flash,x-test-4,glm-5.3-flash,qwen3.8:27b' }}
           QWEN_RESEARCH_LABELS: ${{ (inputs.research_models || 'soclaas') != 'original' && 'recommended' || '' }}
           QWEN_LADDER: ${{ (inputs.research_models || 'soclaas') != 'original' && '1' || '' }}
           QWEN_START_EFFORT: ${{ (inputs.research_models || 'soclaas') != 'original' && 'scrape-extract=light,asknews-filter=light' || '' }}

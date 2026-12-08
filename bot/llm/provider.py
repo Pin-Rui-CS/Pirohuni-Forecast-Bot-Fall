@@ -632,7 +632,7 @@ TIER2_ROLE_NAMES: Final[frozenset[str]] = frozenset(
 # kept for callers that only need the rates.
 SOCLAAS_QUOTA_RATES: Final[dict[str, tuple[float, float]]] = {
     model_id: model.quota_rate for model_id, model in soclaas_models.SOCLAAS_MODELS.items()
-}
+} | {old: soclaas_models.SOCLAAS_MODELS[new].quota_rate for old, new in soclaas_models.ALIASES.items()}
 
 # Where a SoCLaaS route falls back when the gateway is down. An internal NAME,
 # so the fallback arrives with its own policy, and one that must resolve to a
@@ -770,15 +770,16 @@ def route_for_model(model_id: str) -> Route:
     every vendor -- the safest guess, and it is logged.
 
     SoCLaaS ids are the ones in soclaas_models.SOCLAAS_MODELS (DeepSeek's
-    "x-test-2" has no colon), plus any `family:size` id; the role name
+    "deepseek-v4.1-flash" has no colon) and their old aliases (read as the
+    real id), plus any `family:size` id; the role name
     "soclaas" resolves to the head of SOCLAAS_MODEL_CHAIN.
     """
     name = model_id.strip()
     if name == soclaas_models.SOCLAAS_ROLE:
         return _soclaas_route(soclaas_models.primary())
-    if name in soclaas_models.SOCLAAS_MODELS or ":" in name:
+    if soclaas_models.known(name) or ":" in name:
         # `family:size` is the gateway's id convention and nobody else's.
-        return _soclaas_route(name)
+        return _soclaas_route(soclaas_models.canonical(name))
     if "gpt-6" in name or "gpt-5" in name:
         return _gpt6_openrouter_route(name)
     if name.startswith("google/gemini-"):

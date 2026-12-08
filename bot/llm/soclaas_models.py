@@ -3,7 +3,7 @@
 Every model-specific fact the bot needs to talk to a SoCLaaS model lives in
 SOCLAAS_MODELS. Which models it uses, in order, is SOCLAAS_MODEL_CHAIN:
 
-    SOCLAAS_MODEL_CHAIN="x-test-2,x-test-4,x-test-1,qwen3.8:27b"   # DeepSeek, MiniMax, GLM, Qwen
+    SOCLAAS_MODEL_CHAIN="deepseek-v4.1-flash,x-test-4,glm-5.3-flash,qwen3.8:27b"   # DeepSeek, MiniMax, GLM, Qwen
 
 Callers ask for the role name ``"soclaas"`` (SOCLAAS_ROLE) rather than a
 model id; it resolves to the head of the chain, and the request ladder
@@ -31,8 +31,8 @@ from typing import Final
 class SoclaasModel:
     model_id: str
     # Model names the gateway may put in a reply. The id itself always counts;
-    # list any other name it answers with (DeepSeek answers "x-test-2" requests
-    # as "deepseek-v4.1-flash-1017"). A reply naming any other model is refused.
+    # list any other name it answers with (DeepSeek answers "deepseek-v4.1-flash"
+    # requests as "deepseek-v4.1-flash-1017"). A reply naming any other model is refused.
     reply_names: tuple[str, ...] = ()
     # reasoning_effort ladder, deepest first. The ladder starts at the first
     # rung ("deep") or the last ("light") and steps down on a failed attempt.
@@ -57,8 +57,8 @@ class SoclaasModel:
 # Rates read from GET https://soclaas-api.comp.nus.edu.sg/v1/models on 2026-10-20.
 SOCLAAS_MODELS: Final[dict[str, SoclaasModel]] = {m.model_id: m for m in (
     SoclaasModel(
-        "x-test-2",
-        reply_names=("deepseek-v4.1-flash-1017",),
+        "deepseek-v4.1-flash",
+        reply_names=("deepseek-v4.1-flash-1017", "x-test-2"),
         # The gateway rejects "medium" for DeepSeek V4.1 ("must be low, high,
         # xhigh, max, or an integer within [1, 100]"; 2026-10-20). It accepts
         # "none" (probe, 2026-10-22), but whether that stops thinking is
@@ -69,7 +69,7 @@ SOCLAAS_MODELS: Final[dict[str, SoclaasModel]] = {m.model_id: m for m in (
         # comparison); top_k is left out rather than sent untested.
         sampler={"temperature": 1, "top_p": .95},
         quota_rate=(245_125.0, 930_500.0),  # 2026-10-22
-        note="DeepSeek V4.1 Flash, labelled 'Testing' on SoCLaaS; 1M-token context",
+        note="DeepSeek V4.1 Flash (id 'x-test-2' until 2026-12-08); 1M-token context",
     ),
     # GLM and MiniMax (probe, 2026-11-02): the gateway accepted every effort
     # from "max" to "none", including ones /v1/models does not list for them,
@@ -77,15 +77,15 @@ SOCLAAS_MODELS: Final[dict[str, SoclaasModel]] = {m.model_id: m for m in (
     # "low" light and for plumbing. Sampler as DeepSeek's: top_k is accepted
     # but untested. Neither has been evaluated on the bot's tasks yet.
     SoclaasModel(
-        "x-test-1",
-        # On 2026-11-01 the gateway answered 23 "x-test-2" requests as this
-        # model; those stay refused under x-test-2 and reach GLM here instead.
-        reply_names=("glm-5.3-flash",),
+        "glm-5.3-flash",
+        # On 2026-11-01 the gateway answered 23 DeepSeek requests as this
+        # model; those stay refused under DeepSeek and reach GLM here instead.
+        reply_names=("x-test-1",),
         efforts=("high", "low"),
         no_think_effort="low",
         sampler={"temperature": 1, "top_p": .95},
         quota_rate=(157_019.0, 507_577.0),  # 2026-11-02
-        note="GLM 5.3 Flash, labelled 'Test' on SoCLaaS; 1M-token context",
+        note="GLM 5.3 Flash (id 'x-test-1' until 2026-12-08); 1M-token context",
     ),
     SoclaasModel(
         "x-test-4",
@@ -139,7 +139,24 @@ SOCLAAS_MODELS: Final[dict[str, SoclaasModel]] = {m.model_id: m for m in (
 
 # What callers ask for when they mean "the bot's SoCLaaS model".
 SOCLAAS_ROLE: Final = "soclaas"
-DEFAULT_CHAIN: Final = "x-test-2,x-test-4,x-test-1,qwen3.8:27b"
+DEFAULT_CHAIN: Final = "deepseek-v4.1-flash,x-test-4,glm-5.3-flash,qwen3.8:27b"
+
+# Old gateway ids, still served as aliases (SoCLaaS, 2026-12-08). Read as the
+# real id everywhere, so stored runs and env settings that name them still work.
+ALIASES: Final[dict[str, str]] = {
+    "x-test-2": "deepseek-v4.1-flash",
+    "x-test-1": "glm-5.3-flash",
+}
+
+
+def canonical(model_id: str) -> str:
+    """The registry id for ``model_id``: an old alias becomes the real id."""
+    name = model_id.strip()
+    return ALIASES.get(name, name)
+
+
+def known(model_id: str) -> bool:
+    return canonical(model_id) in SOCLAAS_MODELS
 
 # Starting rungs a label may ask for. "medium" predates per-model ladders and
 # is read as "light" for a model whose ladder has no medium rung.
@@ -153,7 +170,7 @@ class UnknownSoclaasModel(ValueError):
 
 def get(model_id: str) -> SoclaasModel:
     try:
-        return SOCLAAS_MODELS[model_id]
+        return SOCLAAS_MODELS[canonical(model_id)]
     except KeyError:
         raise UnknownSoclaasModel(
             f"SoCLaaS model {model_id!r} is not in SOCLAAS_MODELS (bot/llm/soclaas_models.py); "
@@ -162,13 +179,13 @@ def get(model_id: str) -> SoclaasModel:
 
 
 def lookup(model_id: str) -> SoclaasModel | None:
-    return SOCLAAS_MODELS.get(model_id)
+    return SOCLAAS_MODELS.get(canonical(model_id))
 
 
 def chain() -> tuple[str, ...]:
     """SOCLAAS_MODEL_CHAIN as model ids, in the order they are tried. Read live."""
     raw = (os.getenv("SOCLAAS_MODEL_CHAIN") or "").strip() or DEFAULT_CHAIN
-    ids = tuple(dict.fromkeys(part.strip() for part in raw.split(",") if part.strip()))
+    ids = tuple(dict.fromkeys(canonical(part) for part in raw.split(",") if part.strip()))
     if not ids:
         raise UnknownSoclaasModel("SOCLAAS_MODEL_CHAIN is empty")
     return ids
@@ -196,6 +213,7 @@ def fallbacks_from(model_id: str) -> tuple[str, ...]:
     the chain (a forecaster pinned to "qwen3.8:27b") is tried alone.
     """
     ids = chain()
+    model_id = canonical(model_id)
     if model_id in ids:
         return ids[ids.index(model_id):]
     return (model_id,)

@@ -1,6 +1,6 @@
 """Probe a SoCLaaS model before adding it to bot/llm/soclaas_models.py.
 
-    python -m bot.llm.soclaas_probe x-test-2
+    python -m bot.llm.soclaas_probe deepseek-v4.1-flash
 
 Reads the model's quota rates from GET /v1/models, then sends one tiny chat
 call per reasoning effort (and one with top_k) and reports which the gateway
@@ -106,7 +106,7 @@ def probe(model_id: str) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("model_id", help="SoCLaaS model id, e.g. x-test-2")
+    parser.add_argument("model_id", help="SoCLaaS model id, e.g. deepseek-v4.1-flash")
     return probe(parser.parse_args(argv).model_id)
 
 

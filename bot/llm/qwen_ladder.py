@@ -183,7 +183,7 @@ def reply_matches(requested: str, replied: str) -> bool:
     """True when ``replied`` is a name the gateway may use for ``requested``.
 
     Anything else -- the gateway silently serving a different model -- is still
-    refused. DeepSeek answers "x-test-2" requests as "deepseek-v4.1-flash-1017",
+    refused. DeepSeek answers "deepseek-v4.1-flash" requests as "deepseek-v4.1-flash-1017",
     which its registry entry lists.
     """
     if replied == requested:
@@ -208,7 +208,7 @@ def consume(state: StreamState, raw: str, expected_model: str) -> None:
     if item.get("model"):
         state.model = item["model"]
         if not reply_matches(expected_model, item["model"]):
-            # The name goes in the attempt log: on 2026-10-31 nine x-test-2
+            # The name goes in the attempt log: on 2026-10-31 nine DeepSeek
             # replies were refused and the log could not say what answered.
             raise ModelRejected(f"Unexpected response model: {item['model']!r}")
     if item.get("usage"):
