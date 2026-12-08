@@ -5,8 +5,10 @@ Every model judged the same units, so agreement is exact:
   pairwise     for each pair of models: units both marked, either marked
                (Jaccard = both / either), and Cohen's kappa over every unit
                (agreement corrected for chance)
-A unit with distinctive values (bot.brief.facts) that no model marked is added
-by code (support 0): facts capture as much as possible.
+A unit counts as a fact when at least MIN_SUPPORT models marked it and it is
+not a bare date (units.date_only). Hand check, Q47075 (2026-12-08): units one
+model marked were facts 3 times in 12; units no model marked, 0 in 15 (so
+nothing is added by code any more: the 8 such units checked were ads and menus).
 
 Each fact followed (follow.py) is one unit: its text, its position, its key
 (the distinctive values it states), and the models that marked it.
@@ -21,7 +23,9 @@ from itertools import combinations
 
 from bot.brief.facts import distinctive, text_values
 from fact_audit.collect import Fetch, listing_hit
-from fact_audit.units import Unit
+from fact_audit.units import Unit, date_only
+
+MIN_SUPPORT = 2
 
 
 @dataclass
@@ -31,13 +35,15 @@ class Group:
     url: str
     pos: int
     end: int
-    models: list           # models that marked it ([] = added by code)
+    models: list           # models that marked it
     support: int
     key: list              # its distinctive values
     quotes: list           # [the unit's text]
     facts: list            # the models' restatements, for reading only
     kind: str = ""         # sentence | row | item | heading
     fact_ids: list = field(default_factory=list)
+    counted: bool = True   # a fact: MIN_SUPPORT+ models, not a bare date
+    not_counted: str = ""  # why not
 
 
 def _key(text: str) -> list:
@@ -55,14 +61,17 @@ def groups(units_of: dict[str, list[Unit]], marks_by_model: dict[str, list[dict]
         fetch = fetches.get(fetch_id)
         for u in units:
             by = marked.get(u.unit_id, {})
-            key = _key(u.text)
-            if not by and not key:
+            if not by:
                 continue
+            key = _key(u.text)
+            why = ("marked by fewer than %d models" % MIN_SUPPORT if len(by) < MIN_SUPPORT
+                   else "a bare date" if date_only(u.text) else "")
             url = fetch.url if fetch else ""
             if fetch is not None and fetch.kind == "listing":
                 url = listing_hit(fetch.text, u.start) or url
             out.append(Group(u.unit_id, fetch_id, url, u.start, u.end, sorted(by), len(by), key, [u.text],
-                             [f"{m}: {f}" for m, f in sorted(by.items()) if f], u.kind, [u.unit_id]))
+                             [f"{m}: {f}" for m, f in sorted(by.items()) if f], u.kind, [u.unit_id],
+                             not why, why))
     return out
 
 
@@ -87,6 +96,7 @@ def summary(units_of: dict[str, list[Unit]], marks_by_model: dict[str, list[dict
     n_models = len(marks_by_model)
     support = Counter(g.support for g in grs)
     marked = [g for g in grs if g.support]
+    counted = [g for g in grs if g.counted]
     return {
         "models": sorted(marks_by_model),
         "units": sum(len(us) for us in units_of.values()),
@@ -96,7 +106,8 @@ def summary(units_of: dict[str, list[Unit]], marks_by_model: dict[str, list[dict
         "facts_marked_by_any_model": len(marked),
         "facts_by_support": {f"{k} of {n_models} models": support[k] for k in range(n_models, 0, -1)},
         "share_marked_by_all": round(support[n_models] / len(marked), 3) if marked else None,
-        "added_by_code (values no model marked)": support[0],
+        "facts_counted": len(counted),
+        "not_counted": dict(Counter(g.not_counted for g in grs if not g.counted)),
     }
 
 

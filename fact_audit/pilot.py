@@ -59,7 +59,13 @@ def _size(folder: str) -> int:
 
 
 def folder_of(out: str, model: str) -> str:
-    return os.path.join(out, model.replace(":", "_"))
+    """The model's folder; an audit saved before the 2026-12-08 rename used the
+    old id (x-test-1 for GLM, x-test-2 for DeepSeek), which is used if present."""
+    folder = os.path.join(out, model.replace(":", "_"))
+    for old, new in soclaas_models.ALIASES.items():
+        if new == model and not os.path.isdir(folder) and os.path.isdir(os.path.join(out, old)):
+            return os.path.join(out, old)
+    return folder
 
 
 def model_summary(ex: Extractor, seconds: float) -> dict:
@@ -111,23 +117,34 @@ def reference_report(grs, ref_marks: dict[str, list[dict]], n_models: int) -> di
 
 def result_markdown(run, agreement: dict, followed: dict, reference: dict) -> str:
     lines = [f"# Fact audit: Q{run.question_id}, {run.title}", "",
-             f"Run {run.run_id}. Auditors: {', '.join(agreement['models'])}. Units: {agreement['units']}.", "",
-             "## How far the models agree", "",
-             f"Facts marked by any model: {agreement['facts_marked_by_any_model']}; by support: "
-             f"{agreement['facts_by_support']}; added by code: "
-             f"{agreement['added_by_code (values no model marked)']}.", "",
-             "| Pair | Both | Either | Jaccard | Kappa |", "| --- | --- | --- | --- | --- |"]
+             f"Run {run.run_id}. Auditors: {', '.join(agreement['models'])}. Pieces of text: {agreement['units']}.", "",
+             "## Facts", "",
+             f"Pieces marked as a fact by at least one model: {agreement['facts_marked_by_any_model']} "
+             f"({agreement['facts_by_support']}). Counted as facts: {agreement['facts_counted']} "
+             f"(marked by {compare.MIN_SUPPORT}+ models, not a bare date). Not counted: {agreement['not_counted']}.", "",
+             "| Pair of models | Both marked | Either marked | Jaccard | Kappa |", "| --- | --- | --- | --- | --- |"]
     for pair, r in agreement["pairwise"].items():
         lines.append(f"| {pair} | {r['both']} | {r['either']} | {r['jaccard']} | {r['kappa']} |")
-    lines += ["", "## Facts by module: how many reached the brief the forecasters read", "",
-              "| Module | Facts in its sources | Marked by all models | Found in brief | Share found | First missing at (stage: count) |",
-              "| --- | --- | --- | --- | --- | --- |"]
+    d = followed["distinct"]
+    lines += ["", "## Did the facts reach the brief the forecasters read?", "",
+              f"{d['facts']} distinct facts ({d['copies']} counting each source's copy; "
+              f"{d['in_two_or_more_sources']} facts were in two or more sources). "
+              f"Kept whole: {d['kept_whole']}. Kept in part: {d['kept_in_part']}. Not kept: {d['not_kept']}.", "",
+              "### By module (each fact once per module; a fact in two modules' sources counts for both)", "",
+              "| Module | Facts | Kept whole | Kept in part | Share kept | Dropped at a step | Drop point unknown | Dropped at (step: count) |",
+              "| --- | --- | --- | --- | --- | --- | --- | --- |"]
     for module, r in followed["by_module"].items():
         share = f"{r['share_found_in_brief']:.0%}" if r["share_found_in_brief"] is not None else ""
-        lines.append(f"| {module} | {r['passages']} | {r['quoted_by_all_models']} | {r['found_in_brief']} | {share} | "
-                     f"{', '.join(f'{k}: {v}' for k, v in r['first_missing_at'].items())} |")
-    lines += ["", "\"Found in brief\" means code found the unit's text, or all its numbers in one sentence, in the "
-              "brief. A fact the brief reworded without numbers counts as not found.", ""]
+        where = ", ".join(f"{k}: {v}" for k, v in r["first_missing_at"].items())
+        if module == "Question":
+            where = "n/a: the forecasters read the question itself"
+        lines.append(f"| {module} | {r['facts']} | {r['kept_whole']} | {r['kept_in_part']} | {share} | "
+                     f"{r['dropped_at_a_step']} | {sum(r['drop_unknown'].values())}"
+                     f"{' (' + ', '.join(f'{k}: {v}' for k, v in r['drop_unknown'].items()) + ')' if r['drop_unknown'] else ''}"
+                     f" | {where} |")
+    lines += ["", "Kept whole: the fact's text, or all of its 2+ numbers in one sentence, is in the brief. "
+              "Kept in part: one of its sentences, or a table row's label with one of its values. "
+              "Dropped at: the step on the fact's route (made-from links only) where code first stops finding it.", ""]
     for model, r in reference.items():
         lines.append(f"Reference model {model} (the bot's own) marked {r['also_marked']} of the "
                      f"{list(r.values())[1]} facts two or more auditors agreed on ({r['share_also_marked']}).")
@@ -142,7 +159,7 @@ def compare_and_follow(run, fetches, units_of, out: str, models: list[str], refe
     ref_marks = {m: compare.load_marks(os.path.join(folder_of(out, m), "marks.jsonl")) for m in reference
                  if os.path.exists(os.path.join(folder_of(out, m), "marks.jsonl"))}
     grs = compare.groups(units_of, marks, {f.fetch_id: f for f in fetches})
-    _jsonl(os.path.join(out, "groups.jsonl"), compare.rows(grs))
+    _jsonl(os.path.join(out, "groups.jsonl"), compare.rows(grs))       # every marked piece, counted or not
     agreement = compare.summary(units_of, marks, grs)
     ref = reference_report(grs, ref_marks, len(marks))
     for name, data in (("agreement.json", agreement), ("reference.json", ref)):
@@ -152,13 +169,14 @@ def compare_and_follow(run, fetches, units_of, out: str, models: list[str], refe
     fetch_step = {f.fetch_id: f.step_id or "input:question" for f in run.fetches}
     fetch_kind = {f.fetch_id: f.kind for f in run.fetches}
     fol = follow.Follower(run.steps, os.path.join(run.question_dir, "trace"))
-    group_rows = compare.rows(grs)
+    group_rows = compare.rows([g for g in grs if g.counted])
     events = fol.follow(group_rows, fetch_step)
     fate = follow.fates(fol, group_rows, events)
     _jsonl(os.path.join(out, "events.jsonl"), follow.rows(events))
     _jsonl(os.path.join(out, "fates.jsonl"), ({"group_id": k, **v} for k, v in fate.items()))
     followed = follow.count(group_rows, events, fate, len(marks), fetch_kind)
     followed["by_module"] = follow.by_module(group_rows, fate, {f.fetch_id: f.module for f in run.fetches}, len(marks))
+    followed["distinct"] = follow.distinct(group_rows, fate)
     followed["final_steps"] = fol.finals
     with open(os.path.join(out, "follow_summary.json"), "w", encoding="utf-8") as f:
         json.dump(followed, f, ensure_ascii=False, indent=1)

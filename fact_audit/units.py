@@ -122,3 +122,20 @@ def segment(fetch_id: str, text: str) -> list[Unit]:
             para.append((s, e))
     flush()
     return units
+
+
+_MONTH = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|"
+          r"sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?")
+_DATE_ONLY = re.compile(
+    rf"(?:{_MONTH}\s*\d{{1,2}}(?:st|nd|rd|th)?,?\s*\d{{2,4}}"            # December 15,2022 / Dec 01, 2026
+    rf"|\d{{1,2}}\s*{_MONTH},?\s*\d{{2,4}}"                               # 15 December 2022
+    rf"|{_MONTH}\s*\d{{4}}"                                               # December 2022
+    r"|\d{1,4}[/.-]\d{1,2}[/.-]\d{1,4})",                                # 12/4/26, 2026-12-04
+    re.I)
+
+
+def date_only(text: str) -> bool:
+    """True when a unit says nothing but a date ("December 15,2022", "- Dec 01, 2026",
+    "12/4/26"): a byline or stamp with no claim of its own. Not counted as a fact."""
+    core = re.sub(r"^[\s#>*•|-]+|[\s|*.]+$", "", text or "")
+    return bool(core) and _DATE_ONLY.fullmatch(core.strip()) is not None

@@ -228,9 +228,12 @@ async def run_scrape_cycles(
             "extract_report",
             f"{trace_tool} extract report — cycle {cycle_no}",
             delta,
-            # Each cycle reads its own pages and the previous cycle's report;
-            # the provider's section joins every cycle (mark_output below).
-            reads=[research_trace.ref_page(scrape.url) for scrape in scrapes] + extract_refs[-1:],
+            # Each cycle's report is made from its own pages. It is SHOWN the
+            # previous cycle's report only so it does not repeat it: nothing of
+            # that report travels through this one. The provider's section joins
+            # every cycle's report (mark_output below).
+            reads=[research_trace.ref_page(scrape.url) for scrape in scrapes],
+            shown=extract_refs[-1:],
             writes=[extract_ref],
             kind="model",
             meta={

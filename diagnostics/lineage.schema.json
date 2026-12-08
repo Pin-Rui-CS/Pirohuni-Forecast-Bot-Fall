@@ -88,6 +88,8 @@
         "gaps": {"type": "array", "items": {"type": "string"}},
         "inferred": {"type": "boolean"},
         "reads": {"type": "array", "items": {"type": "string"}},
+        "shown": {"type": "array", "items": {"type": "string"}, "description": "References the step was only shown (instructions, a task, text to check against); not edges"},
+        "shown_from": {"type": "array", "items": {"type": "string"}, "description": "Node ids that wrote what the step was shown; no text travels along these"},
         "writes": {"type": "array", "items": {"type": "string"}}
       }
     },

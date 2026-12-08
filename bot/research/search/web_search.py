@@ -217,12 +217,17 @@ async def research_from_hits(
     record_candidates(hits)
     if on_candidates is not None:
         on_candidates()
+    # The section built below carries these results on (the snippets of pages
+    # not scraped, or the ranking step's digest of them), so the listing is
+    # one of the things the section is made from.
+    listing_ref = research_trace.ref_doc(f"search_results:{research_trace.scope_name() or engine.label}")
     research_trace.emit(
         "search_results",
         f"{engine.label} results (per-query rank order)",
         research_trace.format_search_results(hits),
         meta={"queries": queries, "result_count": len(hits), "engine": engine.label},
-        reads=research_trace.feeds(), writes=[research_trace.ref_url(h.url) for h in hits],
+        reads=research_trace.feeds(), shown=research_trace.shown_refs(),
+        writes=[research_trace.ref_url(h.url) for h in hits] + [listing_ref],
         kind="search",
     )
     groups, digest = await rank_hits(
@@ -249,6 +254,7 @@ async def research_from_hits(
     )
     report = cycles[-1].cumulative_report if cycles else ""
     report = report.replace("# SerpAPI Scraped Research", f"# {engine.report_name} Scraped Research", 1)
+    research_trace.add_output([listing_ref])
     return format_section(engine, queries=queries, hits=hits, groups=groups, cycles=cycles,
                           report=report, digest=digest)
 

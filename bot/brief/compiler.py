@@ -945,7 +945,8 @@ def _quote_checked(brief: str, corpus: str, source: str) -> tuple[str, str]:
         meta={"chain": "brief", "items_kept": check.kept, "items_removed": len(check.removed),
               "quotes_not_found": len(check.quotes_dropped), "items_with_own_wording_cut": check.wording_dropped,
               "removed": check.removed[:15], "quotes_not_found_list": check.quotes_dropped[:15]},
-        reads=[research_trace.ref_doc(source), research_trace.ref_doc("compiler_input")],
+        # The research is only what quotes are checked against; the output is the brief.
+        reads=[research_trace.ref_doc(source)], shown=[research_trace.ref_doc("compiler_input")],
         writes=[research_trace.ref_doc("brief:quote-checked")], kind="code", lane="*",
     )
     logger.info("research-compiler | quote check: %d items kept, %d removed, %d quotes not found",

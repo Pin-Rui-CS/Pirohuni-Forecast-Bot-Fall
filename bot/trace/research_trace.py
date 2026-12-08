@@ -46,7 +46,10 @@ _LOCK = threading.Lock()
 # scope (= trace directory path) -> {"seq": int, "events": [dict, ...], "scopes": {...}}
 _STATE: dict[str, dict] = {}
 _ACTIVE, _SCOPE = context.ACTIVE, context.SCOPE  # set here, read by call_log too
-LINEAGE_VERSION = 1
+# 2: steps also declare ``shown`` -- references a step was shown for reference
+# (instructions, a task, text to check against, an earlier round to avoid
+# repeating) but does not pass on. Only ``reads`` are routes text travels along.
+LINEAGE_VERSION = 2
 
 # Steps are saved whole. Until 2026-12-07 each was cut at 200,000 characters,
 # which cut the brief writer's input (up to 400,000) on 53 of 61 recent runs and
@@ -126,12 +129,15 @@ def _canonical_ref(url: str) -> str:
 class scope:
     """``with research_trace.scope("Tavily Search", feeds=[...]):`` around one
     provider's work. Events inside take the provider as their lane, steps that
-    start the provider read ``feeds()``, and ``outputs_of(name)`` later tells
-    the provider's section which references it joined. Never raises."""
+    start the provider read ``feeds()`` and are shown ``shown_refs()``, and
+    ``outputs_of(name)`` later tells the provider's section which references it
+    joined. ``feeds`` are what the provider's text is made from; ``shown`` what it
+    is given only to steer it (the evidence plan, a task). Never raises."""
 
-    def __init__(self, name: str, feeds: list[str] | None = None, lane: str | None = None):
+    def __init__(self, name: str, feeds: list[str] | None = None, lane: str | None = None,
+                 shown: list[str] | None = None):
         self.record = {"name": name, "lane": lane or name, "feeds": list(feeds or ["input:question"]),
-                       "written": [], "read": set(), "marked": None}
+                       "shown": list(shown or []), "written": [], "read": set(), "marked": None}
         self._token = None
 
     def __enter__(self):
@@ -159,6 +165,26 @@ def feeds() -> list[str]:
     """What the current provider's first steps read (``input:question`` outside one)."""
     record = _SCOPE.get()
     return list(record["feeds"]) if record else ["input:question"]
+
+
+def shown_refs() -> list[str]:
+    """What the current provider's steps are shown for reference only (none outside one)."""
+    record = _SCOPE.get()
+    return list(record.get("shown") or []) if record else []
+
+
+def scope_name() -> str | None:
+    """The current provider's name (None outside one)."""
+    record = _SCOPE.get()
+    return record["name"] if record else None
+
+
+def add_output(refs: list[str]) -> None:
+    """Add references to what the current provider's final text is made from,
+    after (or without) ``mark_output``."""
+    record = _SCOPE.get()
+    if record is not None:
+        record["marked"] = list(dict.fromkeys([*(record["marked"] or []), *refs]))
 
 
 def mark_output(refs: list[str]) -> None:
@@ -200,6 +226,7 @@ def emit(
     kind: str | None = None,
     lane: str | None = None,
     duration_s: float | None = None,
+    shown: list[str] | None = None,
 ) -> None:
     """Record one research-state event.
 
@@ -209,7 +236,11 @@ def emit(
 
     Lineage: ``reads``/``writes`` are the references this step consumed and
     produced (``reads`` defaults to the current provider's feeds and is then
-    flagged as defaulted); ``cuts`` lists text a cap or truncation dropped as
+    flagged as defaulted). ``reads`` are only what the step's output is MADE FROM:
+    text that can travel on through it. What the step was only SHOWN -- its
+    instructions, a task, text it checks against, an earlier round it must not
+    repeat -- goes in ``shown`` (default: the provider's ``shown`` when ``reads``
+    is defaulted, else none). The fact audit follows ``reads`` only; ``cuts`` lists text a cap or truncation dropped as
     ``{"kept", "of", "reason"}``; ``kind`` is search | fetch | model | code |
     note; ``lane`` overrides the provider scope ("*" = spans every lane).
     """
@@ -245,7 +276,7 @@ def emit(
             "payload_file": filename,
             "meta": dict(meta or {}),
             "lineage": _lineage_block(trace_dir, seq, stage, label, reads, writes, cuts, input,
-                                      kind, lane, duration_s),
+                                      kind, lane, duration_s, shown),
         }
         with open(os.path.join(trace_dir, filename), "w", encoding="utf-8") as f:
             f.write(text)
@@ -269,7 +300,8 @@ def _lineage_block(*args) -> dict:
         return {"v": LINEAGE_VERSION, "reads": [], "writes": [], "error": f"{type(exc).__name__}: {exc}"}
 
 
-def _build_lineage_block(trace_dir, seq, stage, label, reads, writes, cuts, input_, kind, lane, duration_s) -> dict:
+def _build_lineage_block(trace_dir, seq, stage, label, reads, writes, cuts, input_, kind, lane, duration_s,
+                         shown=None) -> dict:
     record = _SCOPE.get()
     try:
         from bot.trace.source_ledger import current_context
@@ -280,6 +312,7 @@ def _build_lineage_block(trace_dir, seq, stage, label, reads, writes, cuts, inpu
     block = {
         "v": LINEAGE_VERSION,
         "reads": list(reads) if reads is not None else feeds(),
+        "shown": list(shown) if shown is not None else (shown_refs() if reads is None else []),
         "writes": list(writes or []),
         "cuts": [c for c in (cuts or []) if isinstance(c, dict)],
         "kind": kind,
@@ -303,6 +336,7 @@ def _build_lineage_block(trace_dir, seq, stage, label, reads, writes, cuts, inpu
     if record is not None:
         record["written"].extend(block["writes"])
         record["read"].update(block["reads"])
+        record["read"].update(block["shown"])
     return block
 
 

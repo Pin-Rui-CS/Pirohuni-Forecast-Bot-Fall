@@ -31,7 +31,7 @@ _LISTING_HIT = re.compile(r"^\s*(\d+)\.\s+(https?://\S+)", re.M)
 @dataclass
 class Fetch:
     fetch_id: str
-    kind: str              # page | listing | api | question
+    kind: str              # page | listing | section (Public Data APIs) | question
     url: str               # the page, the query's engine, or "question:<field>"
     step_id: str | None    # the Step that produced it (None for question fields)
     text: str
@@ -75,23 +75,9 @@ def _steps(lin: dict) -> list[dict]:
     return [{k: n.get(k) for k in keep} for n in lin["nodes"]]
 
 
-def _api_fetches(art: RunArtifacts, event: dict, sid: str) -> list[Fetch]:
-    """One Fetch per API call result; catalogue lookups (find_apis) are the
-    agent choosing an API, not data about the world."""
-    try:
-        data = json.loads(art.payload(event) or "{}")
-    except ValueError:
-        return []
-    names = {c.get("id"): c for c in data.get("calls") or []}
-    out = []
-    for call_id, result in (data.get("outputs") or {}).items():
-        call = names.get(call_id) or {}
-        if call.get("name") == "find_apis":
-            continue
-        text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, indent=1)
-        out.append(Fetch(f"{sid}.{len(out) + 1}", "api", f"api:{call.get('name', '?')}", sid, text,
-                         meta={"call": call.get("name"), "args": call.get("args")}, module=API))
-    return out
+# The Public Data API module is audited by its output only: the section it hands
+# on ("Public Data APIs"), not the agent's individual API calls and steps.
+API_SECTION = "section:Public Data APIs"
 
 
 def map_run(qdir: str) -> Run:
@@ -115,8 +101,9 @@ def map_run(qdir: str) -> Run:
         elif stage == "search_results":
             fetches.append(Fetch(sid, "listing", event.get("label") or "", sid, art.payload(event),
                                  meta={"lane": lane}, module=section_module(lane).module))
-        elif stage == "apiagent":
-            fetches.extend(_api_fetches(art, event, sid))
+        elif API_SECTION in ((event.get("lineage") or {}).get("writes") or []):
+            fetches.append(Fetch(sid, "section", "Public Data APIs (section)", sid, art.payload(event),
+                                 meta={"lane": lane}, module=API))
     for name in QUESTION_FIELDS:
         value = str(art.question.get(name) or "").strip()
         if value:

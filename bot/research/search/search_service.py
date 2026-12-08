@@ -121,7 +121,8 @@ async def search(queries: list[str], *, budget: SearchBudget, reason: str) -> Se
                 research_trace.format_search_results(outcome.hits),
                 meta={"queries": outcome.ran, "result_count": len(outcome.hits), "engine": engine.label,
                       "reused": [q for q, _, _ in outcome.reused]},
-                reads=research_trace.feeds(), writes=[research_trace.ref_url(h.url) for h in outcome.hits],
+                reads=research_trace.feeds(), shown=research_trace.shown_refs(),
+                writes=[research_trace.ref_url(h.url) for h in outcome.hits],
                 kind="search",
             )
     return outcome

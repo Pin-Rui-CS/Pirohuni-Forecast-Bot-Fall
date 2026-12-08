@@ -117,12 +117,13 @@ async def run_research(
         from bot.research.markets.polymarket_research import scrape_polymarket
 
     async def run_provider(name: str, research_call, feeds: list[str] | None = None,
-                           lane: str | None = None) -> tuple[str, str | None]:
+                           lane: str | None = None, shown: list[str] | None = None) -> tuple[str, str | None]:
         started = time.monotonic()
         try:
             # Lineage: steps traced inside take this provider as their lane and
-            # read ``feeds`` first; its section later reads what they produced.
-            with research_trace.scope(name, feeds=feeds, lane=lane):
+            # read ``feeds`` first (are shown ``shown``); its section later reads
+            # what they produced.
+            with research_trace.scope(name, feeds=feeds, lane=lane, shown=shown):
                 result = await research_call()
             elapsed = time.monotonic() - started
             if result is None or not str(result).strip():
@@ -330,15 +331,17 @@ async def run_research(
     other_provider_tasks = []
     if resolution_task is not None:
         other_provider_tasks.append(resolution_task)
-    plan_feeds = [research_trace.ref_doc("plan")]
-    search_feeds = plan_feeds + ([research_trace.ref_doc("asknews_filtered")] if usable_asknews_research else [])
+    # The plan (and the AskNews block search plans its queries from) steer these
+    # providers: they are shown it, and their text is made from what they fetch.
+    plan_shown = [research_trace.ref_doc("plan")]
+    search_shown = plan_shown + ([research_trace.ref_doc("asknews_filtered")] if usable_asknews_research else [])
     if ENABLE_PREDICTION_MARKET_RESEARCH:
         other_provider_tasks.append(asyncio.create_task(
-            run_provider("Kalshi", lambda: kalshi_call(market_question), feeds=plan_feeds)))
+            run_provider("Kalshi", lambda: kalshi_call(market_question), shown=plan_shown)))
         other_provider_tasks.append(asyncio.create_task(
-            run_provider("Manifold", lambda: manifold_call(market_question), feeds=plan_feeds)))
+            run_provider("Manifold", lambda: manifold_call(market_question), shown=plan_shown)))
         other_provider_tasks.append(asyncio.create_task(
-            run_provider("Polymarket", lambda: polymarket_call(market_question), feeds=plan_feeds)))
+            run_provider("Polymarket", lambda: polymarket_call(market_question), shown=plan_shown)))
 
     # Web search: the engines (SerpAPI -> Tavily -> Firecrawl) are a fallback
     # chain for the search alone, not in parallel, to conserve credits. The
@@ -357,7 +360,7 @@ async def run_research(
     # and never repeats one of the main pass's searches.
     history_task = _start_history_builder(
         run_provider, search_ready, title=title, resolution_criteria=resolution_criteria,
-        fine_print=fine_print, background=background, evidence_plan=evidence_plan, feeds=plan_feeds,
+        fine_print=fine_print, background=background, evidence_plan=evidence_plan, shown=plan_shown,
         target_date=target_date)
 
     try:
@@ -370,7 +373,7 @@ async def run_research(
                 "fine_print": fine_print,
             },
             asknews_research=search_asknews_research,
-            feeds=search_feeds,
+            shown=search_shown,
             run_provider=run_provider,
             should_include=should_include_provider_result,
             on_candidates=candidates_listed,
@@ -484,7 +487,8 @@ async def run_research(
         "artifact check v1 (pre-retry)",
         artifact_check or {},
         meta={"chain": "artifact_check", "version": 1},
-        reads=["input:question", research_trace.ref_doc("plan")] + [research_trace.ref_section(n) for n, _ in included_results],
+        reads=["input:question"] + [research_trace.ref_section(n) for n, _ in included_results],
+        shown=[research_trace.ref_doc("plan")],
         writes=[research_trace.ref_doc("artifact_check:v1")], kind="model", lane="*",
     )
 
@@ -523,7 +527,7 @@ async def run_research(
             "retry_pool", "retry plans pooled across models",
             {"plans": retry_basis["retry_plans"], "pooled": pooled,
              "reasoning": {m: (p.get("retry_plan") or {}).get("reasoning", "") for m, p in extra_plans.items()}},
-            reads=[research_trace.ref_doc("artifact_check:v1")], writes=[], kind="code", lane="*",
+            reads=[], shown=[research_trace.ref_doc("artifact_check:v1")], writes=[], kind="code", lane="*",
         )
         logger.info("[research] retry planners %s; pooled %d queries", list(retry_basis["retry_plans"]), len(pooled))
     retry_label = _select_retry_provider_label(chosen_search_result, ordered_search_engines)
@@ -561,7 +565,7 @@ async def run_research(
                 "retry_provider": retry_label,
             },
             status="skipped",
-            reads=[research_trace.ref_doc("artifact_check:v1")], writes=[], kind="note", lane="*",
+            reads=[], shown=[research_trace.ref_doc("artifact_check:v1")], writes=[], kind="note", lane="*",
         )
     elif wants_artifact_retry:
         retry_queries = [
@@ -584,7 +588,7 @@ async def run_research(
             source_ledger.set_source_context(retry_label, "artifact retry")
             retry_result = await run_provider(
                 f"Focused Artifact Retry ({retry_label})",
-                feeds=[research_trace.ref_doc("artifact_check:v1")],
+                shown=[research_trace.ref_doc("artifact_check:v1")],
                 lane=retry_label,
                 research_call=lambda: asyncio.wait_for(
                     web_search.run_web_research(
@@ -621,7 +625,7 @@ async def run_research(
                     "retry_provider": retry_label,
                 },
                 status="ok" if retry_included else "no-usable-result",
-                reads=[research_trace.ref_doc("artifact_check:v1")], writes=[], kind="note", lane="*",
+                reads=[], shown=[research_trace.ref_doc("artifact_check:v1")], writes=[], kind="note", lane="*",
             )
             if retry_included:
                 included_results.append((retry_result[0], retry_result[1] or ""))
@@ -649,7 +653,7 @@ async def run_research(
                 "artifact_status": (retry_basis or {}).get("status"),
                 "retry_queries": (retry_basis or {}).get("retry_queries") or [],
             },
-            reads=[research_trace.ref_doc("artifact_check:v1")], writes=[], kind="note", lane="*",
+            reads=[], shown=[research_trace.ref_doc("artifact_check:v1")], writes=[], kind="note", lane="*",
         )
 
     for task in specialist_tasks:
@@ -777,7 +781,7 @@ async def _run_web_search(
     *,
     question: dict[str, str],
     asknews_research: str,
-    feeds: list[str],
+    shown: list[str],
     run_provider,
     should_include,
     on_candidates=None,
@@ -799,7 +803,7 @@ async def _run_web_search(
         )
         return None, ["web search (skipped: research token budget spent)"]
 
-    with research_trace.scope("Web Search", feeds=feeds):
+    with research_trace.scope("Web Search", shown=shown):
         try:
             queries = await web_search.plan_queries(asknews_research=asknews_research, **question)
             engine, hits, failures = await web_search.search_with_fallback(
@@ -843,7 +847,7 @@ async def _run_web_search(
         engine.label,
         lambda: web_search.research_from_hits(engine, hits, queries, on_candidates=on_candidates,
                                               **question),
-        feeds=feeds,
+        shown=shown,
     )
     if should_include(*result):
         return result, failures
@@ -1252,7 +1256,8 @@ def _start_early_source_explorer(run_provider, summary_ready: asyncio.Future,
             lambda: source_explorer.explore(
                 title=title, resolution_criteria=resolution_criteria, fine_print=fine_print,
                 artifact_check=gap, resolution_urls=urls),
-            feeds=[research_trace.ref_section("Resolution Criteria Sources")],
+            # The explorer is given the summary's gap and the URLs, not the section's text.
+            shown=[research_trace.ref_section("Resolution Criteria Sources")],
             lane=source_explorer.SECTION_NAME,
         )
 
@@ -1261,7 +1266,7 @@ def _start_early_source_explorer(run_provider, summary_ready: asyncio.Future,
 
 def _start_history_builder(run_provider, search_ready: asyncio.Future, *, title: str,
                            resolution_criteria: str, fine_print: str, background: str,
-                           evidence_plan: str, feeds: list[str],
+                           evidence_plan: str, shown: list[str],
                            target_date: str = "") -> "asyncio.Task | None":
     """Start the history builder as a task, or None when it is switched off.
 
@@ -1285,7 +1290,7 @@ def _start_history_builder(run_provider, search_ready: asyncio.Future, *, title:
             lambda: history_builder.build(
                 title=title, resolution_criteria=resolution_criteria, fine_print=fine_print,
                 background=background, evidence_plan=evidence_plan, target_date=target_date),
-            feeds=feeds,
+            shown=shown,
             lane=history_builder.SECTION_NAME,
         )
 
@@ -1306,7 +1311,7 @@ def _start_specialists(run_provider, artifact_check: dict | None, *, title: str,
          "started": [vars(t) | {"columns": list(t.columns), "queries": list(t.queries)} for t in tasks]
          if specialist.enabled() else [],
          "enabled": specialist.enabled()},
-        reads=[research_trace.ref_doc("artifact_check:v1")], writes=[], kind="note", lane="*",
+        reads=[], shown=[research_trace.ref_doc("artifact_check:v1")], writes=[], kind="note", lane="*",
     )
     if not tasks or not specialist.enabled():
         return []
@@ -1322,7 +1327,7 @@ def _start_specialists(run_provider, artifact_check: dict | None, *, title: str,
             lambda task=task: specialist.run(
                 task, title=title, resolution_criteria=resolution_criteria, fine_print=fine_print,
                 already_tried=already_tried, target_date=target_date),
-            feeds=[research_trace.ref_doc("artifact_check:v1")],
+            shown=[research_trace.ref_doc("artifact_check:v1")],
             lane=name,
         )))
     return started

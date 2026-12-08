@@ -7,7 +7,8 @@ name: Fact audit of a stored run
 #       steps to the brief. The bot's own model (DeepSeek) runs apart as a reference.
 # Free: SoCLaaS calls only, never OpenRouter. It can take hours (maximum thinking), which
 # is why it runs here and not on a laptop.
-# Results: the run page summary (result.md), and the "fact-audit-<question>" artifact.
+# Results: the run page summary (result.md), the "fact-audit-<question>" artifact, and
+# Supabase storage (forecast-runs/fact-audits/q<question>/<run id>.tar.xz; fact_audit/store.py).
 # A job that stopped partway can be continued: give its run id as resume_from_run, and the
 # replies it saved are re-used.
 
@@ -129,3 +130,16 @@ jobs:
             !fact-audit/**/_downloads/
           retention-days: 90
           if-no-files-found: warn
+
+      # Also kept in the library, past the artifact's 90 days:
+      # forecast-runs/fact-audits/q<question>/<this run id>.tar.xz.
+      # Read it back with: python -m fact_audit.store fetch --question-id <q> --out <dir>
+      - name: Store results in Supabase
+        if: always()
+        run: |
+          poetry run python -m fact_audit.store save --question-id "${QUESTION_ID}" \
+            --audit-run "${GITHUB_RUN_ID}" --dir fact-audit
+        env:
+          QUESTION_ID: ${{ inputs.question_id }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}

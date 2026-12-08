@@ -86,7 +86,10 @@ Machine-readable schema: [`lineage.schema.json`](lineage.schema.json). Example d
   "dead_end": false,                 // produced output that no later step read
   "gaps": [],                        // inputs it declared that nothing produced (a pipeline bug)
   "inferred": true,                  // true on older runs: links reconstructed, see §8
-  "reads": ["url:…"], "writes": ["page:…"]   // raw references; debugging only, no need to show
+  "shown_from": ["n7"],              // steps it was only SHOWN (its instructions, a task, an earlier
+                                     // round to avoid repeating); not edges: draw as a faint dotted
+                                     // line at most. Older runs: split by stage, lineage_legacy.split_shown
+  "reads": ["url:…"], "shown": ["doc:plan"], "writes": ["page:…"]   // raw references; debugging only
 }
 ```
 

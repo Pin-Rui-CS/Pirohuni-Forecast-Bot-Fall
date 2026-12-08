@@ -6,7 +6,10 @@ Every trace event carries a ``lineage`` block (written by ``research_trace.emit`
      "kind": ..., "input_file": ..., "duration_s": ...}
 
 ``reads``/``writes`` are plain reference strings (``url:...``, ``page:...``,
-``section:...``, ``doc:...``, ``input:question``). This module knows nothing
+``section:...``, ``doc:...``, ``input:question``). ``reads`` are what a step's
+output is made from; what it was only shown (lineage v2 ``shown``) is kept apart
+as ``shown_from`` and never makes an edge, because no text travels along it.
+This module knows nothing
 about the pipeline's stages: an edge is "B read a reference A wrote", rows are
 graph depth, lanes are the declared source context. A new stage that declares
 its references shows up on the map with no change here.
@@ -52,7 +55,8 @@ def _matches(read: str, written: str) -> bool:
 
 def _resolve_edges(nodes: list[dict]) -> tuple[dict, dict]:
     """(edges, gaps). An exact read links the latest earlier writer of that
-    reference. A read ending in ``*`` links the earlier writers whose reference
+    reference in the reader's own declared lane, else the latest earlier writer
+    (two providers can fetch the same page; each reads its own copy). A read ending in ``*`` links the earlier writers whose reference
     starts with the prefix, keeping only the newest of any that feed one another
     (a step that read "every API agent step" read the last one). An exact read
     nobody wrote is a lineage gap; an unmatched ``*`` read is just optional."""
@@ -60,6 +64,7 @@ def _resolve_edges(nodes: list[dict]) -> tuple[dict, dict]:
     edges: dict[tuple[str, str], list[str]] = defaultdict(list)
     gaps: dict[str, list[str]] = defaultdict(list)
     parents: dict[str, set] = defaultdict(set)
+    lane_of = {n["id"]: n.get("_lane") for n in nodes}
 
     def ancestors(nid: str) -> set:
         seen, stack = set(), list(parents[nid])
@@ -84,7 +89,8 @@ def _resolve_edges(nodes: list[dict]) -> tuple[dict, dict]:
                     if w not in fed and w != nid:
                         edges[(w, nid)].extend(refs)
             elif writers.get(read):
-                edges[(writers[read][-1], nid)].append(read)
+                own = [w for w in writers[read] if node.get("_lane") not in _NO_LANE and lane_of[w] == node["_lane"]]
+                edges[((own or writers[read])[-1], nid)].append(read)
             else:
                 gaps[nid].append(read)
         for a, b in list(edges):
@@ -93,6 +99,24 @@ def _resolve_edges(nodes: list[dict]) -> tuple[dict, dict]:
         for ref in node["_writes"]:
             writers[ref].append(nid)
     return edges, gaps
+
+
+def _resolve_shown(nodes: list[dict]) -> dict[str, list[str]]:
+    """node id -> the earlier nodes that wrote what it was shown (latest writer
+    of an exact reference; every writer of a ``*`` prefix). Not edges."""
+    writers: dict[str, list[str]] = defaultdict(list)
+    out: dict[str, list[str]] = {}
+    for node in nodes:
+        found: list[str] = []
+        for ref in node.get("_shown") or []:
+            if ref.endswith("*"):
+                found += [w for r, ws in writers.items() if _matches(ref, r) for w in ws]
+            elif writers.get(ref):
+                found.append(writers[ref][-1])
+        out[node["id"]] = list(dict.fromkeys(w for w in found if w != node["id"]))
+        for ref in node["_writes"]:
+            writers[ref].append(node["id"])
+    return out
 
 
 def _layers(ids: list[str], edges: dict, stage_of: dict) -> dict:
@@ -340,7 +364,7 @@ def build(art: RunArtifacts, checks=None, *, files_prefix: str | None = None) ->
     inputs = sorted({r for e in events for r in e["lineage"].get("reads", []) if r.startswith("input:")})
     for ref in inputs:
         nodes.append({"id": ref, "seq": None, "stage": "input", "label": ref.split(":", 1)[1].replace("_", " "),
-                      "kind": "input", "_reads": [], "_writes": [ref], "_lane": None, "status": _PASS,
+                      "kind": "input", "_reads": [], "_shown": [], "_writes": [ref], "_lane": None, "status": _PASS,
                       "status_raw": "ok", "error": "", "ts": None, "duration_s": None, "model": None,
                       "cuts": [], "note": "", "output": None, "input": None, "pass": None, "inferred": False})
     texts: dict[str, str] = {}
@@ -348,10 +372,12 @@ def build(art: RunArtifacts, checks=None, *, files_prefix: str | None = None) ->
         lin = e["lineage"]
         nid = f"n{e['seq']}"
         out_file = e.get("payload_file") or None
+        made_from, shown = lineage_legacy.split_shown(e)
+        extra_reads, extra_writes = lineage_legacy.v1_missing_routes(e)
         nodes.append({
             "id": nid, "seq": e["seq"], "stage": e.get("stage"), "label": e.get("label"),
-            "kind": lin.get("kind") or "code", "_reads": list(lin.get("reads") or []),
-            "_writes": list(lin.get("writes") or []), "_lane": lin.get("lane"), "pass": lin.get("pass"),
+            "kind": lin.get("kind") or "code", "_reads": made_from + extra_reads, "_shown": shown,
+            "_writes": list(lin.get("writes") or []) + extra_writes, "_lane": lin.get("lane"), "pass": lin.get("pass"),
             "status": _status(e.get("status")), "status_raw": e.get("status") or "ok",
             "error": e.get("error") or "", "ts": e.get("ts"), "duration_s": lin.get("duration_s"),
             "model": (e.get("meta") or {}).get("model") or lin.get("model"),
@@ -364,8 +390,12 @@ def build(art: RunArtifacts, checks=None, *, files_prefix: str | None = None) ->
         if out_file:
             texts[nid] = _read(os.path.join(art.question_dir, "trace", out_file))
     edges, gaps = _resolve_edges(nodes)
+    shown_from = _resolve_shown(nodes)
     ids = [n["id"] for n in nodes]
-    layer = _layers(ids, edges, {n["id"]: n["stage"] for n in nodes})
+    # Rows also respect shown-only links, so a retry still sits below the check
+    # that set its task; only the edges (routes text travels) come from reads.
+    layer = _layers(ids, list(edges) + [(s, nid) for nid, ss in shown_from.items() for s in ss],
+                    {n["id"]: n["stage"] for n in nodes})
     _lanes(nodes, edges)
     parents, children = defaultdict(list), defaultdict(list)
     for a, b in edges:
@@ -377,6 +407,7 @@ def build(art: RunArtifacts, checks=None, *, files_prefix: str | None = None) ->
         n["layer"] = layer[n["id"]]
         n["group"] = f"{n['lane']}|{n['layer']}|{n['stage']}"
         n["parents"], n["children"] = sorted(parents[n["id"]], key=ids.index), sorted(children[n["id"]], key=ids.index)
+        n["shown_from"] = shown_from.get(n["id"], [])
         n["gaps"] = gaps.get(n["id"], [])
         if n["input"] is not None:
             n["input"]["from"] = n["parents"]
@@ -407,7 +438,7 @@ def build(art: RunArtifacts, checks=None, *, files_prefix: str | None = None) ->
             stage = next((by_id[s["node_id"]]["stage"] for s in f["steps"] if s["state"] == "modified"), "?")
             losses[stage]["modified"] += 1
     for n in nodes:
-        for key in ("_reads", "_writes"):
+        for key in ("_reads", "_shown", "_writes"):
             n[key.lstrip("_")] = n.pop(key)
         n.pop("_lane", None)
     return {

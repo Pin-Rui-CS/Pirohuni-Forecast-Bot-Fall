@@ -306,3 +306,64 @@ def node_for_llm_call(record: dict, nodes: list[dict]) -> str | None:
         if n.get("stage") == "forecast" and f"· {tag}" in str(n.get("label")):
             return n["id"]
     return None
+
+
+# --------------------------------------------------------------------------- shown
+# Lineage v2 (2026-12-08) split what a step was only SHOWN (instructions, a
+# task, text it checks against, an earlier round it must not repeat) from what
+# its output is made from (``reads``). Steps recorded before then listed both
+# as reads. These are the references that were shown-only, as the bot used them
+# up to commit 48319db (each checked against its code). Frozen like the rest of
+# this module: a new step declares ``shown`` itself.
+_V1_SHOWN_ARTIFACT_CHECK_READERS_THAT_CARRY = {"artifact_check", "brief", "raw_view"}
+
+
+def _v1_shown_only(ref: str, stage: str, writes: list[str]) -> bool:
+    if ref == "doc:plan":
+        # The evidence plan steers search, markets, the history builder and the
+        # artifact check; its text reaches the brief as section:Evidence Plan.
+        return True
+    if ref == "doc:asknews_filtered":
+        return stage == "search_results"          # queries are planned from it
+    if ref.startswith("doc:extract:"):
+        return stage == "extract_report"          # shown the last round so as not to repeat it
+    if ref == "doc:artifact_check:v1":
+        # A task for retries and specialist agents; v2, the brief banner and the
+        # raw view carry its found values on.
+        return stage not in _V1_SHOWN_ARTIFACT_CHECK_READERS_THAT_CARRY
+    if ref == "section:Resolution Criteria Sources":
+        return stage == "explore"                 # the explorer gets the gap and URLs only
+    if ref == "doc:compiler_input":
+        return "doc:brief:quote-checked" in writes  # quotes are checked against it
+    return False
+
+
+def v1_missing_routes(event: dict) -> tuple[list[str], list[str]]:
+    """(extra reads, extra writes) for a route a v1 step did not declare.
+
+    A web search provider's section carries its search results on (snippets of
+    the pages it did not scrape: web_search.format_section), but up to commit
+    48319db the section declared only its extract reports. The listing is
+    linked to the section of its lane."""
+    lin = event.get("lineage") or {}
+    if "shown" in lin:
+        return [], []
+    lane, stage, label = str(lin.get("lane") or ""), event.get("stage"), str(event.get("label") or "")
+    ref = f"doc:search_results:{lane}"
+    if stage == "search_results" and label.endswith(" results (per-query rank order)"):
+        return [], [ref]
+    if stage == "provider" and any(str(r).startswith("doc:extract:") for r in lin.get("reads") or []):
+        return [ref], []
+    return [], []
+
+
+def split_shown(event: dict) -> tuple[list[str], list[str]]:
+    """(reads, shown) of one event: as declared on lineage v2+, else split by
+    the v1 rules above."""
+    lin = event.get("lineage") or {}
+    reads = list(lin.get("reads") or [])
+    if "shown" in lin:
+        return reads, list(lin.get("shown") or [])
+    stage, writes = str(event.get("stage") or ""), list(lin.get("writes") or [])
+    shown = [r for r in reads if _v1_shown_only(r, stage, writes)]
+    return [r for r in reads if r not in shown], shown
