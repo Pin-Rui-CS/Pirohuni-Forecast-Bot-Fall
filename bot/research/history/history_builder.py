@@ -42,7 +42,7 @@ from bot.research.history import same_field
 from bot.research.history.table_store import (MAX_COLUMNS, MAX_COUNTS, MAX_NOTE_QUOTE_CHARS, MAX_NOTES, MAX_ROWS,
                                               MAX_TABLES, MIN_NOTE_QUOTE_CHARS, TableStore)
 from bot.research.history.table_store import number as table_number
-from bot.research.search import search_service
+from bot.research.search import query_settings, search_service
 from bot.trace import source_ledger
 
 logger = logging.getLogger(__name__)
@@ -87,6 +87,11 @@ def start_hits() -> list[str]:
         seen.add(hit.url)
         lines.append(f"{' '.join(hit.title.split())[:90] or '(no title)'} -- {hit.url}")
     return lines[:MAX_START_HITS]
+
+
+def _indent(text: str, spaces: int) -> str:
+    """Lines after the first indented, for a block placed inside an indented prompt line."""
+    return text.replace("\n", "\n" + " " * spaces)
 
 
 def _system_prompt(*, title: str, resolution_criteria: str, fine_print: str, background: str,
@@ -146,6 +151,7 @@ Reply with exactly ONE JSON object per turn, nothing else:
       question already ran is not run again: you get that search's results, free. Search for the
       page that HOLDS the table (a statistics page, a list of past cases, a data file), not for
       news about today's question.
+      {_indent(query_settings.guide(), 6)}
   {{"action": "fetch", "urls": ["...", ...], "columns": ["optional", "column", "names"]}}
       Reads up to {MAX_URLS_PER_FETCH} pages or documents ({MAX_PAGES} in total), on any site. For each you get the
       start of its text, its full length, and a summary of every data table in its source (rows,

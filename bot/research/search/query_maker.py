@@ -10,6 +10,7 @@ from typing import Any
 
 from bot.llm.client import call_llm
 from bot.llm.cost_manager import HardLimitExceededError
+from bot.research.search import query_settings
 from bot.utils import _truncate_text
 
 logger = logging.getLogger(__name__)
@@ -71,6 +72,8 @@ Style of Queries:
 2. Avoid duplicate queries
 3. Favour open-ended but specific questions
 
+{search_settings}
+
 Return only valid JSON in this exact shape:
 {{
   "queries": [
@@ -113,6 +116,7 @@ def build_query_generation_prompt(
             asknews_char_limit,
         ),
         max_queries=max_queries,
+        search_settings=query_settings.guide(_as_date(today)),
     )
 
 
@@ -252,6 +256,13 @@ def _fallback_query_plan(
             priority=1,
         )]
     return _dedupe_and_cap_queries(queries, max_queries)
+
+
+def _as_date(text: str) -> datetime.date | None:
+    try:
+        return datetime.date.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
 
 
 def _clean_prompt_field(value: str | None) -> str:

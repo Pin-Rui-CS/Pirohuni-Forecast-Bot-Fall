@@ -118,7 +118,8 @@ async def search(queries: list[str], *, budget: SearchBudget, reason: str) -> Se
             research_trace.emit(
                 "search_results",
                 f"{engine.label} results for the {reason} (per-query rank order)",
-                research_trace.format_search_results(outcome.hits),
+                research_trace.format_search_results(
+                    outcome.hits, notes={q: engine.describe(q) for q in outcome.ran}),
                 meta={"queries": outcome.ran, "result_count": len(outcome.hits), "engine": engine.label,
                       "reused": [q for q, _, _ in outcome.reused]},
                 reads=research_trace.feeds(), shown=research_trace.shown_refs(),
@@ -142,10 +143,13 @@ def format_outcome(outcome: SearchOutcome, *, per_query: int = 8, snippet_chars:
             lines.append("- (no results)")
         return "\n".join(lines)
 
+    engine = web_search.ENGINES.get(outcome.engine)
     parts = []
     for query in outcome.ran:
         if outcome.engine:
-            parts.append(block(f"## {query}", [h for h in outcome.hits if h.query == query]))
+            note = engine.describe(query) if engine else ""
+            parts.append(block(f"## {query}" + (f"\n({note})" if note else ""),
+                               [h for h in outcome.hits if h.query == query]))
         else:
             parts.append(f"## {query}\nsearch failed: {'; '.join(outcome.failures) or 'no engine enabled'}")
     for query, earlier, hits in outcome.reused:

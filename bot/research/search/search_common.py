@@ -52,6 +52,9 @@ class SearchEngine:
     search: Callable[[list[str], str], Awaitable[list[SearchHit]]]
     settings: Callable[[], list[str]] = field(default=lambda: [])
     digest: bool = False
+    # What this engine does with one query's search settings (query_settings),
+    # as a line for the results; "" when the query has none.
+    describe: Callable[[str], str] = field(default=lambda query: "")
 
 
 @dataclass(frozen=True)

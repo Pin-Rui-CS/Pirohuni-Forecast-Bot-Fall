@@ -5,8 +5,9 @@ and the resolution page -- the one page that holds the answer -- got the
 weaker one: two of the six adapters, no render-wait rung and no thin-content
 check, so a login wall counted as success. Both now take the same ladder:
 
-    run cache -> site adapter -> Firecrawl -> Crawl4AI -> Firecrawl render-wait
-    -> Wayback snapshot -> best thin attempt, banner-marked
+    run cache -> site adapter (or the PDF reader, when the server says PDF)
+    -> Firecrawl -> Crawl4AI -> Firecrawl render-wait -> Wayback snapshot
+    -> best thin attempt, banner-marked
 
 ``FetchPolicy`` holds only what legitimately differs by caller (Firecrawl
 priority, cache freshness, timeouts). The caller records the fetch in its own
@@ -62,6 +63,8 @@ _FIRECRAWL_GENERAL_TIMEOUT_SECONDS = 30
 # page timeout gives the render room to finish inside the request.
 _RENDER_WAIT_MS = 8_000
 _FIRECRAWL_RENDER_TIMEOUT_SECONDS = 45
+# Per network step (connect, each read) of the "is this a PDF?" check.
+_PDF_CHECK_TIMEOUT_SECONDS = 10.0
 ENGINE_FIRECRAWL_RENDER = "firecrawl-render-wait"
 ENGINE_WAYBACK = "wayback-snapshot"
 
@@ -221,6 +224,31 @@ async def fetch_page(url: str, policy: FetchPolicy, *, query: str = "") -> Fetch
     return page
 
 
+async def _served_pdf(url: str, engines_tried: list[str], errors: list[str]) -> FetchedPage | None:
+    """The page read by the free PDF reader when the server says it is a PDF;
+    None otherwise, or when reading it failed (the generic rungs follow, as
+    for a ".pdf" address whose reader failed)."""
+    from bot.scrapers.adapters.Pdf import PdfAdapter, download_if_pdf
+    from bot.scrapers.crawler.crawl import record_scrape_content
+
+    try:
+        data = await download_if_pdf(url, timeout=_PDF_CHECK_TIMEOUT_SECONDS)
+        if data is None:
+            return None
+        result = await PdfAdapter().from_bytes(url, data)
+    except HardLimitExceededError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - fall through to the generic rungs
+        logger.warning("[adapter] pdf (by content type) failed for %s: %s: %s",
+                       url, type(exc).__name__, exc)
+        engines_tried.append("adapter:pdf")
+        errors.append(f"adapter:pdf: {type(exc).__name__}: {exc}")
+        return None
+    logger.info("[adapter] pdf handling %s (served as a PDF)", url)
+    record_scrape_content(url, result.content)
+    return FetchedPage(url, True, "adapter:pdf", content=result.content)
+
+
 async def _fetch_page(url: str, policy: FetchPolicy, *, query: str = "") -> FetchedPage:
     from dataclasses import replace
 
@@ -303,6 +331,15 @@ async def _fetch_page(url: str, policy: FetchPolicy, *, query: str = "") -> Fetc
                        adapter.name, url, adapter_error)
         engines_tried.append(f"adapter:{adapter.name}")
         errors.append(f"adapter:{adapter.name}: {adapter_error}")
+    else:
+        # A PDF at an address without ".pdf" (fda.gov/media/<id>/download): the
+        # server's headers say so, and it goes to the free PDF reader rather
+        # than to Firecrawl, which bills per PDF page (Q47087: one report cost
+        # 135 of the question's 25 credits). For any other page only the
+        # headers are read.
+        page = await _served_pdf(url, engines_tried, errors)
+        if page is not None:
+            return page
 
     firecrawl_on = not policy.firecrawl_off and (
         not policy.firecrawl_switchable or ENABLE_FIRECRAWL_GENERAL_SCRAPE)

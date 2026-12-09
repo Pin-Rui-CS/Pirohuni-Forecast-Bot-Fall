@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 
 from bot.config import TAVILY_API_KEY, TAVILY_SEARCH_DEPTH
+from bot.research.search import query_settings
 from bot.research.search.search_common import (
     SearchEngine,
     SearchHit,
@@ -63,13 +64,18 @@ async def _gather_tavily_queries(
     search_depth: str,
 ) -> list[tuple[str, dict[str, Any]]]:
     async def fetch(query: str) -> tuple[str, dict[str, Any]]:
+        text, settings = query_settings.split(query)
         payload: dict[str, Any] = {
-            "query": query,
+            "query": text,
             "search_depth": search_depth or "basic",
             "topic": "general",
             "max_results": max_results,
             "include_answer": False,
             "include_raw_content": False,
+            # Each result's publish date, so readers can tell new from old
+            # (without it every result read "date: n/a"). Same 1 credit.
+            "include_published_date": True,
+            **request_settings(settings)[0],
         }
         response = await client.post(
             TAVILY_SEARCH_URL,
@@ -114,6 +120,38 @@ def _parse_tavily_results(query: str, payload: dict[str, Any]) -> list[SearchHit
     return parsed
 
 
+def request_settings(settings: query_settings.SearchSettings) -> tuple[dict[str, Any], list[str], list[str]]:
+    """(request fields, settings applied, settings not applied with why)."""
+    fields: dict[str, Any] = {}
+    applied: list[str] = []
+    skipped: list[str] = []
+    if settings.after:
+        fields["start_date"] = settings.after.isoformat()
+        applied.append(f"after {settings.after.isoformat()}")
+    if settings.before:
+        fields["end_date"] = settings.before.isoformat()
+        applied.append(f"before {settings.before.isoformat()}")
+    if settings.news:
+        fields["topic"] = "news"
+        applied.append("news only")
+    if settings.sites:
+        fields["include_domains"] = list(settings.sites)
+        applied.append("only " + ", ".join(settings.sites))
+    if settings.exclude_sites:
+        fields["exclude_domains"] = list(settings.exclude_sites)
+        applied.append("leaving out " + ", ".join(settings.exclude_sites))
+    if settings.country:
+        # Tavily takes a full country name ("sweden"), not a code.
+        skipped.append(f"country {settings.country} (Tavily takes country names, not codes)")
+    return fields, applied, skipped
+
+
+def describe(query: str) -> str:
+    settings = query_settings.split(query)[1]
+    _, applied, skipped = request_settings(settings)
+    return query_settings.note("Tavily", settings, applied, skipped)
+
+
 def _coerce_optional_float(value: Any) -> float | None:
     try:
         return float(value)
@@ -127,4 +165,5 @@ ENGINE = SearchEngine(
     report_name="Tavily",
     search=search_tavily,
     settings=lambda: [f"Tavily search depth: {_search_depth() or 'None'}"],
+    describe=describe,
 )

@@ -18,7 +18,7 @@ from bot.config import (
 )
 from bot.llm.client import call_llm
 from bot.llm.cost_manager import HardLimitExceededError, MonetaryCostManager
-from bot.research.search import search_service, web_search
+from bot.research.search import query_settings, search_service, web_search
 # The near-duplicate test lives with the shared search function, which uses it
 # to keep every tool from repeating a search.
 from bot.research.search.search_service import same_query
@@ -1052,6 +1052,8 @@ whose fetch failed, is worth a query naming it. Put no month or date into a quer
 source states that date. A forecast needs three inputs (Job 2 lists them); one that research
 lacks and a search can still find is often the most useful query. Return no queries when
 nothing searchable would change the forecast.
+{search_settings}
+These settings work in an agent's "queries" too.
 Besides queries, you may send up to {max_agents} research agents ("agents"). A search returns snippets
 and a few pages; an agent reads pages and documents for several minutes and brings back only text
 copied from them, checked by code. Send one when a missing fact needs that work:
@@ -1630,6 +1632,7 @@ async def verify_required_artifact(
         already_tried=already_tried if already_tried is not None else _already_tried_section(),
         max_retry_queries=_MAX_RETRY_QUERIES,
         max_agents=_MAX_SPECIALIST_AGENTS,
+        search_settings=query_settings.guide(),
     )
     try:
         response = await call_llm(

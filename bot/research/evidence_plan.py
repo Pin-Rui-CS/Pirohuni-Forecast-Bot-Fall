@@ -4,6 +4,7 @@ import json
 
 from bot.llm.client import call_llm
 from bot.llm.cost_manager import HardLimitExceededError
+from bot.research.search import query_settings
 from bot.utils import _truncate_text
 from bot.trace import research_trace
 
@@ -200,6 +201,9 @@ Rules:
 - When the question resolves off a curated page, tracker, leaderboard, or scheduled data release ("as shown/displayed on X as of date D"), the source's update mechanics — whether it refreshes before the deadline and what a refresh can legally or physically contain — are often MORE decision-relevant than the underlying race. Fill resolution_mechanics with concrete cadences, calendars, and lags to verify (e.g. filing deadlines, release schedules, disclosure windows), and add mechanics_queries that target them specifically. If the official figure only comes out after the period ends, look for those earlier readings; never write "no data before the release" without checking. List a partial reading of the resolution period itself under direct_evidence, a reading of the preceding period under near_proxy_evidence, and add a query for their latest values to mechanics_queries.
 - When the question resolves by direct observation of an event rather than a published source, set both resolution_mechanics text fields to "Not applicable — resolves by direct observation of the event" and leave mechanics_queries empty.
 - Do not forecast or estimate probabilities.
+
+Every search query above (track_record_queries, mechanics_queries, history_queries, search_queries) may carry settings:
+{query_settings.guide()}
 """.strip()
 
 

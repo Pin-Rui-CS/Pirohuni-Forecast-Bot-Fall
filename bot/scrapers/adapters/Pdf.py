@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from urllib.parse import urlparse
 
 import httpx
@@ -47,7 +48,10 @@ class PdfAdapter(UrlAdapter):
         return urlparse(url).path.lower().endswith(".pdf")
 
     async def extract(self, url: str, query: str = "", timeout: float = 30.0) -> AdapterResult:
-        data = await _download(url, timeout=timeout)
+        return await self.from_bytes(url, await _download(url, timeout=timeout))
+
+    async def from_bytes(self, url: str, data: bytes) -> AdapterResult:
+        """Parse a PDF already downloaded (see download_if_pdf)."""
         if not data.startswith(b"%PDF"):
             raise ValueError(
                 f"URL did not serve a PDF (no %PDF magic bytes; got {data[:64]!r})."
@@ -73,21 +77,52 @@ class PdfAdapter(UrlAdapter):
         return AdapterResult(url=url, adapter=self.name, content=content, metadata=metadata)
 
 
+_HEADERS = {"User-Agent": USER_AGENT, "Accept": "application/pdf,*/*"}
+
+
 async def _download(url: str, timeout: float) -> bytes:
-    headers = {"User-Agent": USER_AGENT, "Accept": "application/pdf,*/*"}
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-        async with client.stream("GET", url, headers=headers) as response:
+        async with client.stream("GET", url, headers=_HEADERS) as response:
             response.raise_for_status()
-            declared = response.headers.get("content-length")
-            if declared and int(declared) > MAX_PDF_BYTES:
-                raise ValueError(f"PDF too large: {declared} bytes (cap {MAX_PDF_BYTES}).")
-            chunks: list[bytes] = []
-            received = 0
-            async for chunk in response.aiter_bytes():
-                received += len(chunk)
-                if received > MAX_PDF_BYTES:
-                    raise ValueError(f"PDF too large: exceeded {MAX_PDF_BYTES} bytes mid-download.")
-                chunks.append(chunk)
+            return await _read_body(response)
+
+
+async def download_if_pdf(url: str, timeout: float) -> bytes | None:
+    """The file when the server says it is a PDF, else None.
+
+    For addresses that do not end in ".pdf" (fda.gov/media/<id>/download):
+    the server's headers decide, and for anything else only the headers are
+    read before the connection is closed. Q47087 (2026-12-09): an FDA report
+    at such an address went to Firecrawl, which billed 135 credits for its
+    pages against a 25-credit question budget, and every later page of the
+    question lost Firecrawl.
+    """
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        async with client.stream("GET", url, headers=_HEADERS) as response:
+            if response.status_code >= 400 or not served_as_pdf(response.headers):
+                return None
+            return await _read_body(response)
+
+
+def served_as_pdf(headers) -> bool:
+    """A PDF content type, or a file name ending in .pdf (servers that send
+    application/octet-stream with an attachment name)."""
+    kind = (headers.get("content-type") or "").lower()
+    name = (headers.get("content-disposition") or "").lower()
+    return "pdf" in kind or bool(re.search(r"filename\*?=[^;]*\.pdf\b", name))
+
+
+async def _read_body(response: httpx.Response) -> bytes:
+    declared = response.headers.get("content-length")
+    if declared and int(declared) > MAX_PDF_BYTES:
+        raise ValueError(f"PDF too large: {declared} bytes (cap {MAX_PDF_BYTES}).")
+    chunks: list[bytes] = []
+    received = 0
+    async for chunk in response.aiter_bytes():
+        received += len(chunk)
+        if received > MAX_PDF_BYTES:
+            raise ValueError(f"PDF too large: exceeded {MAX_PDF_BYTES} bytes mid-download.")
+        chunks.append(chunk)
     return b"".join(chunks)
 
 

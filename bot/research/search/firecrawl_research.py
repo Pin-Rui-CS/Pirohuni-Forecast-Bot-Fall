@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import logging
 import math
 from typing import Any
@@ -9,6 +10,7 @@ from typing import Any
 import httpx
 
 from bot.config import FIRECRAWL_API_KEY, FIRECRAWL_SEARCH_TBS
+from bot.research.search import query_settings
 from bot.research.search.search_common import (
     SearchEngine,
     SearchHit,
@@ -99,6 +101,8 @@ async def _gather_firecrawl_queries(
         }
         if tbs:
             payload["tbs"] = tbs
+        # The query's own settings (query_settings) override the defaults.
+        payload.update(request_settings(query)[0])
 
         response = await client.post(
             FIRECRAWL_SEARCH_URL,
@@ -126,6 +130,8 @@ def _parse_firecrawl_results(
     sources: tuple[str, ...],
 ) -> list[SearchHit]:
     data = payload.get("data", payload)
+    # A query set to news only asked Firecrawl for that source alone.
+    sources = tuple(request_settings(query)[0].get("sources") or sources)
     parsed: list[SearchHit] = []
     if isinstance(data, list):
         source_items = [("web", data)]
@@ -163,6 +169,48 @@ def _parse_firecrawl_results(
     return parsed
 
 
+def request_settings(query: str) -> tuple[dict[str, Any], list[str], list[str]]:
+    """(request fields, settings applied, settings not applied with why) for
+    one query: its search text plus its settings (query_settings)."""
+    text, settings = query_settings.split(query)
+    fields: dict[str, Any] = {"query": text}
+    applied: list[str] = []
+    skipped: list[str] = []
+    if settings.after or settings.before:
+        start = settings.after or datetime.date(1990, 1, 1)
+        end = settings.before or datetime.date.today()
+        fields["tbs"] = f"cdr:1,cd_min:{_us_date(start)},cd_max:{_us_date(end)}"
+        applied.extend(f"{name} {day.isoformat()}" for name, day in
+                       (("after", settings.after), ("before", settings.before)) if day)
+    if settings.news:
+        fields["sources"] = ["news"]
+        applied.append("news only")
+    if settings.sites:
+        fields["includeDomains"] = list(settings.sites)
+        applied.append("only " + ", ".join(settings.sites))
+    if settings.exclude_sites:
+        if settings.sites:
+            skipped.append("leaving out " + ", ".join(settings.exclude_sites)
+                           + " (Firecrawl cannot combine it with only-these-sites)")
+        else:
+            fields["excludeDomains"] = list(settings.exclude_sites)
+            applied.append("leaving out " + ", ".join(settings.exclude_sites))
+    if settings.country:
+        fields["country"] = settings.country.upper()
+        applied.append(f"country {settings.country}")
+    return fields, applied, skipped
+
+
+def describe(query: str) -> str:
+    settings = query_settings.split(query)[1]
+    _, applied, skipped = request_settings(query)
+    return query_settings.note("Firecrawl", settings, applied, skipped)
+
+
+def _us_date(day: datetime.date) -> str:
+    return f"{day.month}/{day.day}/{day.year}"
+
+
 def _per_source_limit(total_results_per_query: int, sources: tuple[str, ...]) -> int:
     total = max(1, int(total_results_per_query))
     return max(1, math.ceil(total / max(1, len(sources))))
@@ -186,4 +234,5 @@ ENGINE = SearchEngine(
     # Firecrawl descriptions can be near-whole pages (44879: ~4,300 chars per
     # result on the retry, 66K for the block), so the ranking call digests them.
     digest=True,
+    describe=describe,
 )

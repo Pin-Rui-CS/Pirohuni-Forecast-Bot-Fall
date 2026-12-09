@@ -224,7 +224,7 @@ async def research_from_hits(
     research_trace.emit(
         "search_results",
         f"{engine.label} results (per-query rank order)",
-        research_trace.format_search_results(hits),
+        research_trace.format_search_results(hits, notes={q: engine.describe(q) for q in queries}),
         meta={"queries": queries, "result_count": len(hits), "engine": engine.label},
         reads=research_trace.feeds(), shown=research_trace.shown_refs(),
         writes=[research_trace.ref_url(h.url) for h in hits] + [listing_ref],
@@ -592,7 +592,8 @@ def format_section(
         results_block = "\n".join(raw_lines).strip() if hits else "No search results found."
 
     settings = "\n".join(engine.settings())
-    query_lines = "\n".join(f"- {query}" for query in queries)
+    query_lines = "\n".join(
+        f"- {query}" + (f"\n  ({note})" if (note := engine.describe(query)) else "") for query in queries)
     return f"""
 ======================================================================
 {engine.label.upper()} RESEARCH

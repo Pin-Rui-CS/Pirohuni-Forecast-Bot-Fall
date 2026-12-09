@@ -372,10 +372,11 @@ def finalize() -> None:
 # Payload formatting helpers for callers (duck-typed, never raise)
 # ---------------------------------------------------------------------------
 
-def format_search_results(results) -> str:
+def format_search_results(results, notes: dict[str, str] | None = None) -> str:
     """Render provider search results grouped by query, in per-query rank
     order — the ordering the audit ledger loses. Duck-types SearchHit
-    (.url/.snippet) and older result objects (.link, .content)."""
+    (.url/.snippet) and older result objects (.link, .content). ``notes``
+    holds, per query, what the engine did with its search settings."""
     try:
         by_query: dict[str, list] = {}
         for result in results:
@@ -383,6 +384,8 @@ def format_search_results(results) -> str:
         lines: list[str] = []
         for query, items in by_query.items():
             lines.append(f"## Query: {query}")
+            if (notes or {}).get(query):
+                lines.append(f"({notes[query]})")
             for rank, item in enumerate(items, 1):
                 url = getattr(item, "url", "") or getattr(item, "link", "")
                 score = getattr(item, "score", None)

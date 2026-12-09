@@ -31,7 +31,7 @@ from bot.llm import provider as llm_provider
 from bot.research.agents.page_tools import PageReader
 from bot.research.history import history_builder
 from bot.research.history.table_store import MAX_COLUMNS, MAX_NOTE_QUOTE_CHARS, MIN_NOTE_QUOTE_CHARS, TableStore
-from bot.research.search import search_service
+from bot.research.search import query_settings, search_service
 from bot.trace import source_ledger
 
 logger = logging.getLogger(__name__)
@@ -136,6 +136,7 @@ Pages the bot's searches found:
 
 Reply with exactly ONE JSON object per turn, nothing else. Actions:
   {{"action": "search", "queries": ["..."]}}   web search, up to {history_builder.MAX_QUERIES_PER_SEARCH} queries a turn, {MAX_SEARCHES} in total.
+      {history_builder._indent(query_settings.guide(), 6)}
   {{"action": "fetch", "urls": ["..."]}}       read pages or documents ({MAX_PAGES} in total). Each result says
       "read by:": the method that served the page. A Wayback snapshot is an archived copy that may be
       older than the live page; a site reader's extract is not the page itself.
