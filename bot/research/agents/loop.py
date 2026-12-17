@@ -93,10 +93,14 @@ async def run(*, system: str, handlers: dict[str, Handler], label: str, trace_st
               trace_name: str, max_turns: int, wall_seconds: float,
               meta: Callable[[], dict] | None = None,
               status_line: Callable[[], str] | None = None,
-              opening: str = "") -> Outcome:
+              opening: str = "",
+              check_final: Callable[[dict], str] | None = None) -> Outcome:
     """Run the loop. ``handlers`` maps an action name to its coroutine; "final"
     needs none. ``meta()`` adds fields to each turn's trace record, and
     ``status_line()`` a line appended to every tool result (budgets left).
+    ``check_final(action)`` may turn a "final" action down ONCE, while turns
+    remain, by returning what is still undone (Q47206: a specialist ended
+    without the count its task asked for); "" accepts it.
     ``opening`` is what the first message tells the model before it acts (work
     already done for it, e.g. tables set up and searches run); default: nothing.
 
@@ -111,6 +115,7 @@ async def run(*, system: str, handlers: dict[str, Handler], label: str, trace_st
     names = ", ".join([*handlers, "final"])
     outcome = Outcome()
     started = time.monotonic()
+    objected = False
     try:
         async with asyncio.timeout(wall_seconds):
             for turn in range(1, max_turns + 1):
@@ -126,7 +131,13 @@ async def run(*, system: str, handlers: dict[str, Handler], label: str, trace_st
                     result = f"Could not read your reply ({exc}). Reply with one JSON object."
                 else:
                     kind = action.get("action")
-                    if kind == "final":
+                    objection = ""
+                    if kind == "final" and check_final is not None and not objected and turn < max_turns:
+                        objection = check_final(action)
+                    if objection:
+                        objected = True
+                        result = objection
+                    elif kind == "final":
                         final, result = action, ""
                     elif kind in handlers:
                         result = await handlers[kind](action)

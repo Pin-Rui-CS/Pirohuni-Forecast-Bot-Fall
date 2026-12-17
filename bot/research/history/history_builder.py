@@ -34,8 +34,7 @@ import httpx
 
 from bot.llm import provider as llm_provider
 from bot.research.agents import loop
-from bot.research.agents.page_tools import (FIND_CONTEXT, MAX_URLS_PER_FETCH, TEXT_CHARS, USER_AGENT, PageReader,
-                                            host_of, page_links)
+from bot.research.agents.page_tools import USER_AGENT, PageReader, actions_guide, host_of, page_links
 from bot.research.evidence_plan import (ARTIFACT_HEADING, HISTORY_TABLES_HEADING, MAIN_SIGNAL_HEADING, plan_history,
                                         plan_sections)
 from bot.research.history import same_field
@@ -49,7 +48,7 @@ logger = logging.getLogger(__name__)
 
 SECTION_NAME = "History Tables"
 LABEL = "history-builder"
-MAX_TURNS = int(os.getenv("HISTORY_BUILDER_MAX_TURNS", "14"))
+MAX_TURNS = int(os.getenv("HISTORY_BUILDER_MAX_TURNS", "18"))
 MAX_PAGES = int(os.getenv("HISTORY_BUILDER_MAX_PAGES", "25"))
 MAX_SEARCHES = int(os.getenv("HISTORY_BUILDER_MAX_SEARCHES", "10"))
 # Pages that may use the Fetcher's Firecrawl rung. The question's Firecrawl
@@ -60,7 +59,7 @@ MAX_QUERIES_PER_SEARCH = 3
 # Editions one "same_field" action may read (free routes only; they do not count
 # against MAX_PAGES). A table holds MAX_ROWS rows, so more would not fit.
 MAX_SAME_FIELD_DOCUMENTS = 40
-WALL_SECONDS = float(os.getenv("HISTORY_BUILDER_TIMEOUT_SECONDS", "1200"))
+WALL_SECONDS = float(os.getenv("HISTORY_BUILDER_TIMEOUT_SECONDS", "1600"))
 MAX_START_HITS = 30
 _MAX_BACKGROUND_CHARS = 3_000
 
@@ -152,19 +151,7 @@ Reply with exactly ONE JSON object per turn, nothing else:
       page that HOLDS the table (a statistics page, a list of past cases, a data file), not for
       news about today's question.
       {_indent(query_settings.guide(), 6)}
-  {{"action": "fetch", "urls": ["...", ...], "columns": ["optional", "column", "names"]}}
-      Reads up to {MAX_URLS_PER_FETCH} pages or documents ({MAX_PAGES} in total), on any site. For each you get the
-      start of its text, its full length, and a summary of every data table in its source (rows,
-      columns, first and last rows), named P<page>.T<n>. A PDF or spreadsheet comes back as text;
-      a CSV or JSON file as a table. With "columns", only tables having ALL those columns are
-      shown.
-  {{"action": "text", "url": "...", "from": 0}}
-      The full text of one page or document, {TEXT_CHARS:,} characters at a time ("from" is where to start).
-  {{"action": "find", "url": "...", "word": "..."}}
-      Every place a word occurs on a page, with {FIND_CONTEXT} characters either side.
-  {{"action": "rows", "table": "P1.T2", "contains": "optional word"}}
-      Every row of one page table (of a very long one, its most recent rows), or only the rows
-      holding a word.
+{actions_guide(MAX_PAGES)}
   {{"action": "same_field", "table": "A", "columns": {{"date": "date", "value": "..."}},
     "example": {{"url": "...", "value": "20,552", "date": "11 de noviembre de 2026", "date_iso": "2026-11-11"}},
     "documents": {{"from_page": "...", "links_containing": "...", "max": {MAX_SAME_FIELD_DOCUMENTS}}}}}
@@ -388,12 +375,18 @@ async def run(*, title: str, resolution_criteria: str = "", fine_print: str = ""
 async def drive(*, system: str, store: TableStore, pages: PageReader, budget: search_service.SearchBudget,
                 today: date, label: str, trace_stage: str, trace_name: str, search_reason: str,
                 max_turns: int, max_pages: int, wall_seconds: float, tables: list | None = None,
-                queries: list | None = None, set_up_by: str = "", opening_note: str = "") -> loop.Outcome:
+                queries: list | None = None, set_up_by: str = "", opening_note: str = "",
+                items: list[str] | None = None, track_items: bool = False) -> loop.Outcome:
     """The turn loop of an agent that fills a TableStore: the history builder,
     and the specialist agents the artifact check sends (bot.research.specialist).
     ``tables`` set up before the first turn (by ``set_up_by``) and ``queries``
     run then; ``opening_note`` comes first in the opening message. The final
-    action's coverage, quotes and gaps go into ``store``."""
+    action's coverage, quotes and gaps go into ``store``.
+
+    ``track_items``: the task's separate facts (``items``, or listed by the
+    model in its first action when none are given) are tracked one by one;
+    each turn shows which are open, and a "final" leaving one open, with no
+    account of what was tried, is turned down once while turns remain."""
 
     async def run_search(queries) -> str:
         queries = [str(q) for q in (queries if isinstance(queries, list) else [])][:MAX_QUERIES_PER_SEARCH]
@@ -427,6 +420,18 @@ async def drive(*, system: str, store: TableStore, pages: PageReader, budget: se
         async def rows(action: dict) -> str:
             return pages.rows(str(action.get("table")), str(action.get("contains") or ""))
 
+        async def chart(action: dict) -> str:
+            return await pages.chart(client, str(action.get("url") or ""), loop.int_arg(action, "page") or None,
+                                     list(action.get("values") or []))
+
+        async def api_docs(action: dict) -> str:
+            return await pages.api_docs(client, action.get("api") or "", action.get("need") or "",
+                                        action.get("endpoint") or "", action.get("under") or "")
+
+        async def api(action: dict) -> str:
+            return await pages.api(client, action.get("url") or "", action.get("params"),
+                                   bool(action.get("all_pages")), bool(action.get("allow_unlisted")), today)
+
         async def add_rows(action: dict) -> str:
             return store.add_rows(action.get("table"), action.get("rows") or [])
 
@@ -435,6 +440,27 @@ async def drive(*, system: str, store: TableStore, pages: PageReader, budget: se
 
         async def add_quotes(action: dict) -> str:
             return store.add_quotes(action.get("quotes") or [])
+
+        async def set_items(action: dict) -> str:
+            return store.set_items(action.get("items"))
+
+        def check_final(action: dict) -> str:
+            """Turn down a final that leaves an item open (see track_items)."""
+            if not track_items:
+                return ""
+            carried(action)
+            store.add_quotes(action.get("also_noted") or [])
+            store.note_not_found(action.get("not_found"))
+            if not store.items:
+                return ('Not finished: list the separate facts your task asks for first, '
+                        '{"action": "items", "items": ["..."]}, and account for each.')
+            still_open = store.open_items()
+            if not still_open:
+                return ""
+            lines = "\n".join(f"  {n}. {store.items[n - 1]}" for n in still_open)
+            return (f"Not finished. These items have no kept quote and no account of what you tried:\n{lines}\n"
+                    "Keep looking with the turns you have (a site's API often holds a number no page shows), "
+                    'or send final again with "not_found": {"<item number>": "what you tried"} for each.')
 
         async def same_field_action(action: dict) -> str:
             return await _same_field(action, store=store, pages=pages, client=client, today=today)
@@ -448,6 +474,8 @@ async def drive(*, system: str, store: TableStore, pages: PageReader, budget: se
                 out.append(store.add_rows(item.get("table"), item.get("rows") or []))
             for item in _as_list(action.get("count")):
                 out.append(store.count(item.get("table"), item.get("where") or []))
+            if action.get("action") != "items" and isinstance(action.get("items"), list) and track_items:
+                out.append(store.set_items(action.get("items")))
             if action.get("action") != "add_quotes" and action.get("quotes"):
                 out.append(store.add_quotes(action.get("quotes")))
             return "\n".join(out)
@@ -466,6 +494,9 @@ async def drive(*, system: str, store: TableStore, pages: PageReader, budget: se
             replies += 1
             line = (f"Left: {max_turns - replies} turns, {budget.left} searches, "
                     f"{max(0, max_pages - len(pages.fetched))} pages. So far: {store.status()}.")
+            if track_items:
+                line += ("\n" + store.items_status() if store.items else
+                         '\nList the separate facts your task asks for: {"action": "items", "items": ["..."]}.')
             # On 2026-11-12 (Q46584 replay) the model read pages for 13 turns
             # looking for one complete list and ended with an empty table,
             # though two pages it had read each stated a row.
@@ -479,6 +510,9 @@ async def drive(*, system: str, store: TableStore, pages: PageReader, budget: se
         # searches, so the model's first turn starts with a fetch or a search
         # instead of planning. Without tables the first turn is the model's.
         parts = [opening_note.strip()] if opening_note.strip() else []
+        if track_items and items:
+            parts.append(store.set_items(list(items)).replace("Items set:", "The items your task asks for "
+                                                               "(tie each quote to one with \"item\"):"))
         if tables:
             defined = store.define(tables, by=set_up_by)
             parts.append(f"{set_up_by[:1].upper()}{set_up_by[1:]} has set up these tables for you (send \"plan\" "
@@ -490,13 +524,15 @@ async def drive(*, system: str, store: TableStore, pages: PageReader, budget: se
             opening="\n\n".join(parts),
             handlers={**{name: with_carried(handler) for name, handler in (
                           ("plan", plan), ("search", search), ("fetch", fetch), ("text", text),
-                          ("find", find), ("rows", rows), ("same_field", same_field_action))},
-                      "add_rows": add_rows, "count": count, "add_quotes": add_quotes},
+                          ("find", find), ("rows", rows), ("chart", chart), ("api_docs", api_docs), ("api", api),
+                          ("same_field", same_field_action))},
+                      "add_rows": add_rows, "count": count, "add_quotes": add_quotes,
+                      **({"items": set_items} if track_items else {})},
             label=label, trace_stage=trace_stage, trace_name=trace_name,
             max_turns=max_turns, wall_seconds=wall_seconds,
             meta=lambda: {"pages_fetched": len(pages.fetched), "searches": budget.used,
                           "rows": store.row_count(), "quotes": len(store.notes), "rejected": store.rejected},
-            status_line=status_line)
+            status_line=status_line, check_final=check_final if track_items else None)
     if outcome.final is not None:
         carried(outcome.final)   # rows, counts and quotes sent with the final action
         store.finish(outcome.final)

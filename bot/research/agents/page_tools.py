@@ -21,6 +21,9 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
+from bot.research.agents import chart_reader
+from bot.research.agents.api_caller import KNOWN_APIS, ApiCaller, known_api_for
+from bot.research.agents.api_caller import host_of as api_host
 from bot.research.resolution import series_discovery
 from bot.research.resolution.embedded_tables import Table, extract_tables, visible_text
 from bot.scrapers.fetch import separators_lost
@@ -34,6 +37,9 @@ MAX_RESULT_CHARS = 60_000
 # One "text" action returns at most this much of a page's or document's visible
 # text; a longer one is read in further calls with "from".
 TEXT_CHARS = 30_000
+# A fetch shows only the start of each page's text; "text" returns the rest.
+PREVIEW_CHARS = 700
+PREVIEW_CHARS_WITH_COLUMNS = 300
 # Documents the plain download cannot read as text. They go through the
 # Fetcher instead, whose first rung (the PDF adapter) is free.
 DOCUMENT_SUFFIXES = (".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx")
@@ -46,6 +52,8 @@ DATA_SUFFIXES = (".csv", ".tsv", ".txt", ".json")
 # instead of guessing them (2026-10-24: 5 of 8 turns went on guessed 404s).
 MAX_LINKS_PER_PAGE = 40
 MAX_FIND_HITS = 15
+# Chart reads per agent run: each is three model reads of a minute or more.
+MAX_CHART_READS = 4
 FIND_CONTEXT = 200
 _HREF = re.compile(r'href="([^"#]+)', re.IGNORECASE)
 _ABS_URL = re.compile(r"https?://[^\s\"'<>\\)]+")
@@ -87,6 +95,73 @@ FLATTENED_WARNING = (
 
 
 PLAIN_DOWNLOAD = "plain download"
+API_REQUEST = "api"
+
+
+def actions_guide(max_pages: int, where: str = "on any site") -> str:
+    """The prompt text describing fetch, text, find, rows, chart, api_docs and api, for every agent
+    that reads pages through a PageReader. Kept here, beside the code it
+    describes, so all agents are told the same thing and a change to a tool
+    changes what they are told.
+
+    Why (2026-12-10, Q47191): each agent's prompt had its own copy. The
+    specialist's said only "read pages or documents" and "more of one page's
+    text"; it took a fetch's 700-character excerpt for the whole page, decided
+    the USACE year tables were cut off after day 2, and spent its page budget on
+    archive copies of pages it already held in full. The history builder, whose
+    copy said "the start of its text", read the same pages with "text"."""
+    return f"""  {{"action": "fetch", "urls": ["...", ...], "columns": ["optional", "column", "names"]}}
+      Reads up to {MAX_URLS_PER_FETCH} pages or documents per turn ({max_pages} in total), {where}. For each
+      you get: "read by:", the method that served it (a Wayback snapshot is an archived copy that
+      may be older than the live page; a site reader's extract is not the page itself); its full
+      text length; ONLY THE FIRST {PREVIEW_CHARS} characters of its text ({PREVIEW_CHARS_WITH_COLUMNS} with "columns") -- the rest is
+      there, read it with "text"; a summary of every data table found in it (rows, columns, first
+      and last rows), named P<page>.T<n>, with rows dated after today marked FUTURE; and the
+      same-site links it contains that you have not been shown yet. A table may be an HTML table,
+      a data file (CSV, TSV, JSON, XML) or columns of plain text. A document (PDF, Word, Excel,
+      PowerPoint) comes back as text. With "columns", only tables having ALL those columns are
+      shown -- use it when fetching many similar pages.
+  {{"action": "text", "url": "...", "from": 0}}
+      The full text of one page or document, {TEXT_CHARS:,} characters at a time ("from" is the
+      character to start at; the reply says where the next part starts, or that the text ended).
+      Fetches the page first if you have not yet.
+  {{"action": "find", "url": "...", "word": "..."}}
+      Every place a word occurs in a page's raw source (a document's text), with {FIND_CONTEXT}
+      characters either side. Use it on long pages and scripts instead of paging through them.
+  {{"action": "rows", "table": "P1.T2", "contains": "optional word"}}
+      Every row of one page table (of a very long one, its most recent rows). With "contains",
+      only the rows holding that word (any case) and how many there are; zero matching rows in a
+      complete list is itself a finding.
+  {{"action": "chart", "url": "...", "page": 16, "values": ["50% line on 21 Dec 2026", "..."]}}
+      Reads named values off a chart or other picture: one page of a PDF ("page" as in the
+      document's "[Picture on page N ...]" line) or an image file. A model reads it {chart_reader.READS} times and a
+      value is given only when the reads agree; even then it is APPROXIMATE, usually within 1% of the
+      axis range, now and then several % off. Name each value exactly: which line, bar or series,
+      at which date or category. Use it only for a number that is in a picture and in no text or
+      table. At most {MAX_CHART_READS} charts in total; each takes a minute or more.
+  {{"action": "api_docs", "api": "metaculus.com", "need": "what you want, in words"}}
+      A site's WHOLE API: where its machine-readable spec comes from and how current it is, the
+      endpoints that best match "need", and every endpoint with its parameters and allowed values
+      (for a large API, every endpoint's path, with the full text kept for "text" and "find"). Look
+      through all of it: a filter on a list endpoint often answers what no single page shows.
+      "endpoint": "/path" gives one endpoint; "under": "/path" every endpoint under a path. "api" is a
+      site, the API's docs page or its spec address. With no spec it says so: then read the API's
+      docs pages with "fetch" and "text" and call it with "api".
+      Verified specs: {_api_names(spec=True)}. The bot holds keys for {_api_names(key=True)} and adds them
+      itself -- never write a key.
+  {{"action": "api", "url": "https://...", "params": {{"name": "value"}}, "all_pages": false}}
+      One GET request to an API; the reply is read like a page (tables, "text", "find", "rows").
+      "all_pages": true reads every page of a list and gives the item count -- the way to count
+      the items that match a filter. A parameter or value the spec does not list
+      is refused, because APIs ignore a wrong one silently and return unfiltered data;
+      "allow_unlisted": true sends it anyway and checks whether it changed the reply. Use an API
+      for what pages do not show: counts, filtered lists, full histories. Counts as one page."""
+
+
+def _api_names(spec: bool = False, key: bool = False) -> str:
+    """The known APIs, from api_caller.KNOWN_APIS, so the prompt cannot drift from the code."""
+    names = [a.name for a in KNOWN_APIS if (not spec or a.spec_url) and (not key or a.key_env)]
+    return ", ".join(names) or "none"
 
 
 def read_by(engine: str) -> str:
@@ -106,8 +181,11 @@ def read_by(engine: str) -> str:
         ENGINE_WAYBACK: "Wayback Machine snapshot (an archived copy, possibly older than the live page; "
                         "its capture date is in the text)",
         source_ledger.ENGINE_CACHE: "this run's cache (fetched earlier in the run by another step)",
+        API_REQUEST: "the site's API (a GET request, with the bot's key where it holds one)",
     }
-    if engine.startswith("adapter-raw:"):
+    if engine in ("adapter-raw:api", "adapter:api"):
+        label = names[API_REQUEST]
+    elif engine.startswith("adapter-raw:"):
         label = f"the {engine.split(':', 1)[1]} site reader (the site's own copy of the page)"
     elif engine.startswith("adapter:"):
         label = f"the {engine.split(':', 1)[1]} site reader (its own extract of the page, not the page itself)"
@@ -165,7 +243,7 @@ def page_links(page_url: str, page: str, hosts: set[str]) -> list[str]:
 
 
 class PageReader:
-    """The fetch / text / source / find / rows tools of one agent run.
+    """The fetch / text / source / find / rows / chart / api_docs / api tools of one agent run.
 
     ``hosts``: the sites that may be fetched, or None for any site. With a set,
     the sites those pages' own code calls are added as they are seen -- one
@@ -201,6 +279,13 @@ class PageReader:
         # and rows), so a value quoted from a table can be checked too.
         self.shown: dict[str, list[str]] = {}
         self._squashed: dict[tuple[str, str, int], str] = {}
+        # API access for the "api_docs" and "api" actions.
+        self.api_caller = ApiCaller()
+        # Sites whose API the model has been told about (once per site).
+        self.api_hinted: set[str] = set()
+        # Downloaded files for the "chart" action: url -> (bytes, content type).
+        self.files: dict[str, tuple[bytes, str]] = {}
+        self.chart_reads = 0
 
     def allowed(self, url: str) -> bool:
         return url.startswith("http") and (self.hosts is None or host_of(url) in self.hosts)
@@ -217,6 +302,23 @@ class PageReader:
         of the page, and a row's quote must be checked against the page itself.
         """
         try:
+            from bot.scrapers.adapters import find_adapter
+
+            first = find_adapter(url)
+        except Exception:  # noqa: BLE001 - adapters are optional
+            first = None
+        if getattr(first, "first", False):
+            adapter = first
+            # An API address: read with the bot's key, not downloaded without it.
+            try:
+                raw = await adapter.raw_page(url)
+            except Exception as exc:  # noqa: BLE001 - the plain download and the Fetcher still try
+                logger.info("[page-tools] %s adapter failed for %s: %s: %s", adapter.name, url, type(exc).__name__, exc)
+                raw = None
+            if raw:
+                self.method[url] = f"adapter-raw:{adapter.name}"
+                return (raw, adapter.raw_content_type, url), ""
+        try:
             with sources.recorded_elsewhere():   # its text is saved by the caller (agent_page)
                 fetched = await series_discovery._fetch(client, url)
             error = "HTTP error, or the page is over the size cap"
@@ -230,13 +332,15 @@ class PageReader:
             from bot.scrapers.adapters import find_adapter
 
             adapter = find_adapter(url)
-            raw = await adapter.raw_page(url) if adapter is not None else None
+            # (an adapter asked first is not asked twice)
+            raw = await adapter.raw_page(url) if adapter is not None and not getattr(adapter, "first", False) \
+                else None
         except Exception as exc:  # noqa: BLE001 - an adapter failure leaves the Fetcher to try
             logger.info("[page-tools] adapter raw page failed for %s: %s: %s", url, type(exc).__name__, exc)
             raw = None
         if raw:
             self.method[url] = f"adapter-raw:{getattr(adapter, 'name', 'site')}"
-            return (raw, "text/html", url), ""
+            return (raw, getattr(adapter, "raw_content_type", "text/html"), url), ""
         return None, error
 
     async def _fetcher_text(self, url: str, free_only: bool = False) -> tuple[str, str]:
@@ -314,7 +418,7 @@ class PageReader:
                     warning = "\n" + FLATTENED_WARNING
                 out.append(f"## {prefix} {url} ({kind}, {len(text):,} chars of text; "
                            f"\"text\" action for all of it)\nread by: {read_by(self.method[url])}"
-                           f"{warning}\ntext: {text[:700]}")
+                           f"{warning}\ntext: {text[:PREVIEW_CHARS]}" + self._api_hint(url))
                 continue
             page = fetched[0]
             source_ledger.record_url_event(url, source_ledger.ROLE_SCRAPED, engine=self.engine,
@@ -330,7 +434,7 @@ class PageReader:
                      f"{len(self.texts[url]):,} chars of visible text, {len(tables)} embedded tables"
                      + (f", {len(shown)} with columns {columns}" if columns else "") + ")",
                      f"read by: {read_by(self.method.get(url, PLAIN_DOWNLOAD))}",
-                     "visible text: " + self.texts[url][:300 if columns else 700]]
+                     "visible text: " + self.texts[url][:PREVIEW_CHARS_WITH_COLUMNS if columns else PREVIEW_CHARS]]
             # A site-wide table is summarised once: on 2026-10-30 (Q46516) the
             # same cookie-settings table filled every one of 30 pages.
             for t in shown:
@@ -367,6 +471,9 @@ class PageReader:
                     lines.append("settings in its code: " + "; ".join(settings))
                 if templates:
                     lines.append("address templates in its code: " + " | ".join(templates))
+            hint = self._api_hint(url)
+            if hint:
+                lines.append(hint.strip())
             self.shown.setdefault(url, []).append("\n".join(lines))
             out.append("\n".join(lines))
         result = "\n\n".join(out)
@@ -476,6 +583,149 @@ class PageReader:
         result = (f"{prelude}\n\n" if prelude else "") + head + "\n" + "\n".join(hits)
         if url in self.flattened:
             result = f"{FLATTENED_WARNING}\n\n{result}"
+        return result[:MAX_RESULT_CHARS]
+
+    async def chart(self, client: httpx.AsyncClient, url: str, page: int | None, names: list[str]) -> str:
+        """Values read off one PDF page or image file by chart_reader.
+
+        The result joins what the agent was shown of the page, so a row quoting
+        a reading passes the quote check; every reading in it says "approx."."""
+        names = [str(n).strip() for n in names or [] if str(n).strip()]
+        if not names:
+            return ('give "values": the values to read, each named exactly '
+                    '(which line, bar or series; at which date or category)')
+        if not self.allowed(url):
+            return f"## chart: {url}\nrefused: only {', '.join(sorted(self.hosts or []))} may be fetched"
+        if self.chart_reads >= MAX_CHART_READS:
+            return f"## chart: {url}\nrefused: the {MAX_CHART_READS}-chart budget is spent"
+        image, media_type, error = await self._chart_image(client, url, page)
+        if error:
+            return f"## chart: {url}\n{error}"
+        self.chart_reads += 1
+        readings = await chart_reader.read_chart(image, media_type, names[:chart_reader.MAX_VALUES])
+        where = f"page {page} of " if page else ""
+        result = (f"## chart: {where}{url} -- read from the image by a model, {chart_reader.READS} times; "
+                  f"values are APPROXIMATE\n" + "\n".join(r.line() for r in readings))
+        if len(names) > chart_reader.MAX_VALUES:
+            result += f"\n(only the first {chart_reader.MAX_VALUES} values were read)"
+        self.shown.setdefault(url, []).append(result)
+        sources.record("agent_chart", url, result,
+                       meta={"agent": self.engine, "page": page, "model": chart_reader.MODEL})
+        return result
+
+    async def _chart_image(self, client: httpx.AsyncClient, url: str,
+                           page: int | None) -> tuple[bytes, str, str]:
+        """(image, media type, error) for one PDF page or image file."""
+        import asyncio
+
+        from bot.scrapers.adapters.Pdf import MAX_PDF_BYTES
+
+        if url not in self.files:
+            try:
+                with sources.recorded_elsewhere():
+                    async with client.stream("GET", url) as response:
+                        response.raise_for_status()
+                        chunks, size = [], 0
+                        async for chunk in response.aiter_bytes():
+                            chunks.append(chunk)
+                            size += len(chunk)
+                            if size > MAX_PDF_BYTES:
+                                return b"", "", f"the file is over {MAX_PDF_BYTES:,} bytes"
+                        body = b"".join(chunks)
+                        kind = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
+            except httpx.HTTPError as exc:
+                return b"", "", f"could not download the file: {type(exc).__name__}: {exc}"
+            self.files[url] = (body, kind)
+        body, kind = self.files[url]
+        if body.startswith(b"%PDF"):
+            if not page:
+                return b"", "", 'a PDF needs "page": the number in its "[Picture on page N ...]" line'
+            try:
+                png = await asyncio.to_thread(chart_reader.render_pdf_page, body, int(page))
+            except Exception as exc:  # noqa: BLE001 - a bad page is the agent's to fix
+                return b"", "", f"could not draw the page: {exc}"
+            return png, "image/png", ""
+        if kind in chart_reader.IMAGE_TYPES:
+            return body, kind, ""
+        return b"", "", (f"not a PDF or an image ({kind or 'no content type'}); a chart on a web page is "
+                         "read from its image file's address")
+
+    def _api_hint(self, url: str) -> str:
+        """One line, the first time a page of a site with a known API is read:
+        the page and the API hold different things (Q47206: the tournament
+        page had the leaderboard, only the API had the resolved count)."""
+        api = known_api_for(url)
+        if api is None or api.host in self.api_hinted:
+            return ""
+        self.api_hinted.add(api.host)
+        return (f"\nthis site has an API ({api.name}" + (", key held by the bot" if api.key_env else "")
+                + f"): see {{\"action\": \"api_docs\", \"api\": \"{api.host}\", \"need\": \"...\"}}")
+
+    def _api_allowed(self, url: str) -> bool:
+        """A reader limited to some sites may also call those sites' APIs
+        (kalshi.com's data is on api.elections.kalshi.com)."""
+        if self.allowed(url):
+            return True
+        api = known_api_for(url)
+        return bool(api and self.hosts and any(api_host(h) == site or api_host(h).endswith("." + site)
+                                               for h in self.hosts for site in api.sites))
+
+    async def api_docs(self, client: httpx.AsyncClient, api: str, need: str = "", endpoint: str = "",
+                       under: str = "") -> str:
+        self.api_caller.last_listing = None
+        shown = await self.api_caller.docs(client, str(api or ""), need=str(need or ""),
+                                           endpoint=str(endpoint or ""), under=str(under or ""))
+        if self.api_caller.last_listing:
+            # The whole API's text, every parameter of every endpoint, for
+            # "text" and "find" (not a page fetched: no page budget used).
+            url, full = self.api_caller.last_listing
+            self.texts[url] = full
+            self.method.setdefault(url, API_REQUEST)
+        return shown[:MAX_RESULT_CHARS]
+
+    async def api(self, client: httpx.AsyncClient, url: str, params: dict | None, all_pages: bool,
+                  allow_unlisted: bool, today: date) -> str:
+        """One API request, kept like a fetched page: its text for "text" and
+        "find", its tables for "rows", and what was shown for the quote check."""
+        url = str(url or "").strip()
+        if url.startswith("http") and not self._api_allowed(url):
+            return f"## api: {url}\nrefused: only {', '.join(sorted(self.hosts or []))} and their APIs may be read"
+        if len(self.fetched) >= self.max_pages:
+            return f"## api: {url}\nrefused: the {self.max_pages}-page budget is spent"
+        reply = await self.api_caller.call(client, url, params if isinstance(params, dict) else {},
+                                           all_pages=bool(all_pages), allow_unlisted=bool(allow_unlisted))
+        if not reply.ok:
+            return f"## api: {reply.display_url}\n{reply.error}"[:MAX_RESULT_CHARS]
+        display = reply.display_url
+        # The count and paging are part of the stored text, so a quote can
+        # hold them: "121 items" is the answer when a list is counted.
+        count_line = (f"API reply from {display}: {reply.items:,} items, {reply.pages} page(s); "
+                      + "; ".join(reply.notes) if reply.items is not None else
+                      f"API reply from {display}" + ("; " + "; ".join(reply.notes) if reply.notes else ""))
+        text = count_line + "\n" + reply.text
+        self.fetched.append(display)
+        prefix = f"P{len(self.fetched)}"
+        self.method[display] = API_REQUEST
+        self.texts[display] = text
+        self.sources[display] = text
+        source_ledger.record_url_event(display, source_ledger.ROLE_SCRAPED, engine=self.engine,
+                                       ok=True, chars=len(text))
+        sources.record("agent_api", display, text,
+                       meta={"agent": self.engine, "items": reply.items, "pages": reply.pages},
+                       content_type="application/json")
+        tables = extract_tables(display, text, id_prefix=f"{prefix}.T")
+        self.tables.update((t.id, t) for t in tables)
+        count = f"{reply.items:,} items" if reply.items is not None else "not a list"
+        lines = [f"## {prefix} {display} (API reply: {count}, {reply.pages} page(s), {len(text):,} chars; "
+                 f"\"text\" and \"find\" read all of it)",
+                 f"read by: {read_by(API_REQUEST)}"]
+        lines += [f"note: {note}" for note in reply.notes]
+        lines.append("reply: " + text[:2 * PREVIEW_CHARS])
+        for t in tables:
+            first = self.first_seen.setdefault(t.digest, t.id)
+            lines.append(t.summary(today) if first == t.id else f"[{t.id}] {len(t.rows)} rows; same table as {first}")
+        result = "\n".join(lines)
+        self.shown.setdefault(display, []).append(result)
         return result[:MAX_RESULT_CHARS]
 
     def read_by(self, url: str) -> str:

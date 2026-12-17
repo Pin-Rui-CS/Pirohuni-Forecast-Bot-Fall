@@ -291,6 +291,17 @@ def _user_message(prompt: str, cache_static_prefix: bool, route: Any) -> dict:
     }
 
 
+def _image_message(prompt: str, images: list[tuple[str, bytes]]) -> dict:
+    """A user message holding the prompt and images, as data URLs."""
+    import base64
+
+    parts: list[dict] = [{"type": "text", "text": prompt}]
+    for media_type, data in images:
+        url = f"data:{media_type};base64,{base64.b64encode(data).decode()}"
+        parts.append({"type": "image_url", "image_url": {"url": url}})
+    return {"role": "user", "content": parts}
+
+
 async def call_llm(
     prompt: str,
     model: str = "anthropic/claude-opus-5.5",
@@ -301,12 +312,14 @@ async def call_llm(
     max_tokens: int | None = None,
     raise_on_truncation: bool = False,
     deliberate: bool = False,
+    images: list[tuple[str, bytes]] | None = None,
 ) -> str | tuple[str, str]:
     """Call the LLM (see ``_call_llm``), naming the call in the external call log."""
     token = call_log.set_label(_label)
     try:
         return await _call_llm(prompt, model, temperature, _label, return_transcript,
-                               cache_static_prefix, max_tokens, raise_on_truncation, deliberate)
+                               cache_static_prefix, max_tokens, raise_on_truncation, deliberate,
+                               images)
     finally:
         call_log.reset_label(token)
 
@@ -321,6 +334,7 @@ async def _call_llm(
     max_tokens: int | None = None,
     raise_on_truncation: bool = False,
     deliberate: bool = False,
+    images: list[tuple[str, bytes]] | None = None,
 ) -> str | tuple[str, str]:
     """Call the LLM via the provider selected by ``LLM_PROVIDER``.
 
@@ -334,6 +348,9 @@ async def _call_llm(
     ``deliberate=True`` marks a call whose answer is the reasoning itself (the
     forecast runs and the tiebreaker). On a model that thinks by default, only
     these calls keep thinking; see ``llm_provider._soclaas_route``.
+
+    ``images``: (media type, bytes) pairs sent after the prompt, for a model
+    that reads images (the chart reader). The prompt is then not cached.
 
     ``model`` is given in the bot's internal namespace (e.g.
     ``anthropic/claude-opus-5.5``, which names the *role* as much as the model)
@@ -356,7 +373,8 @@ async def _call_llm(
     logger.info("[LLM] %s | model=%s | prompt_chars=%d", _label, model, len(prompt))
     logger.debug("[LLM] %s prompt:\n%s", _label, prompt)
 
-    messages = [_user_message(prompt, cache_static_prefix, route)]
+    messages = [_image_message(prompt, images) if images
+                else _user_message(prompt, cache_static_prefix, route)]
     request_payload: dict = {
         "messages": messages,
         "temperature": temperature,

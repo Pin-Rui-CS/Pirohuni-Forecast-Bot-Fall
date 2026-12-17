@@ -29,14 +29,13 @@ MAX_NOTES = 8
 # with its context, short enough to stay one passage.
 MIN_NOTE_QUOTE_CHARS = 25
 MAX_NOTE_QUOTE_CHARS = 600
-MAX_CELL_CHARS = 120
 MIN_QUOTE_CHARS = 4
 _OPS = (">=", "<=", "!=", "==", ">", "<", "contains")
 _DATE_KEY = re.compile(r"\d{4}(-\d{2}(-\d{2})?)?")
 
 
 def _clean(value) -> str:
-    return " ".join(str(value if value is not None else "").split())[:MAX_CELL_CHARS]
+    return " ".join(str(value if value is not None else "").split())
 
 
 def _loose(text: str) -> str:
@@ -168,6 +167,11 @@ class TableStore:
         self.notes_heading = notes_heading
         self.rejected = 0
         self.could_not_find = ""
+        # The separate facts a task asks for (a specialist's), each with the
+        # quotes kept for it (indexes into notes) or why it was not found.
+        self.items: list[str] = []
+        self.item_quotes: dict[int, list[int]] = {}
+        self.item_not_found: dict[int, str] = {}
         # Every change to a table's definition during the run, in order.
         self.changes: list[str] = []
 
@@ -323,9 +327,55 @@ class TableStore:
                 # nothing about completeness, so the table counts as incomplete.
                 text = stated.get("text") if isinstance(stated, dict) else stated
                 table.complete = isinstance(stated, dict) and stated.get("complete") is True
-                table.coverage = " ".join(str(text or "").split())[:400]
+                table.coverage = " ".join(str(text or "").split())
         self.add_quotes(final.get("also_noted") or [])
-        self.could_not_find = " ".join(str(final.get("could_not_find") or "").split())[:600]
+        self.note_not_found(final.get("not_found"))
+        self.could_not_find = " ".join(str(final.get("could_not_find") or "").split())
+
+    def set_items(self, items) -> str:
+        """The task's separate facts, numbered from 1. Set once: the list a
+        quote is tied to must not change under it."""
+        if self.items:
+            return "The items are already set:\n" + self.items_list()
+        cleaned = [" ".join(str(i).split()) for i in (items if isinstance(items, list) else []) if str(i).strip()]
+        if not cleaned:
+            return 'Give "items": ["each separate fact your task asks for", "..."].'
+        self.items = cleaned
+        return "Items set:\n" + self.items_list()
+
+    def items_list(self) -> str:
+        return "\n".join(f"  {n}. {item}" for n, item in enumerate(self.items, 1))
+
+    def open_items(self) -> list[int]:
+        """Items with no kept quote and no account of why none was found."""
+        return [n for n in range(1, len(self.items) + 1)
+                if not self.item_quotes.get(n) and n not in self.item_not_found]
+
+    def items_status(self) -> str:
+        if not self.items:
+            return ""
+        parts = []
+        for n, item in enumerate(self.items, 1):
+            if self.item_quotes.get(n):
+                parts.append(f"{n} found ({len(self.item_quotes[n])} quote(s))")
+            elif n in self.item_not_found:
+                parts.append(f"{n} not found")
+            else:
+                parts.append(f"{n} OPEN ({item})")
+        return "Items: " + "; ".join(parts)
+
+    def note_not_found(self, accounts) -> None:
+        """{"2": "what was tried"}: an item looked for and not found."""
+        if not isinstance(accounts, dict):
+            return
+        for key, text in accounts.items():
+            try:
+                n = int(str(key).strip().lstrip("#"))
+            except ValueError:
+                continue
+            text = " ".join(str(text or "").split())
+            if 1 <= n <= len(self.items) and text and not self.item_quotes.get(n):
+                self.item_not_found[n] = text
 
     def add_quotes(self, items: list) -> str:
         """Keep passages copied from pages: {"url", "quote"}. A quote stays only
@@ -339,9 +389,13 @@ class TableStore:
                 continue
             url, quote = str(item.get("url") or "").strip(), " ".join(str(item.get("quote") or "").split())
             if len(self.notes) >= self.max_notes:
-                out.append(f"- not kept, the list is full ({self.max_notes}): {quote[:60]!r}")
+                out.append(f"- not kept, the list is full ({self.max_notes}): {quote!r}")
                 continue
-            if any(quote == q and url == u for q, u in self.notes):
+            tied = _item_number(item.get("item"), len(self.items))
+            existing = next((i for i, (q, u) in enumerate(self.notes) if quote == q and url == u), None)
+            if existing is not None:
+                if tied and existing not in self.item_quotes.setdefault(tied, []):
+                    self.item_quotes[tied].append(existing)
                 continue
             if len(quote) < MIN_NOTE_QUOTE_CHARS:
                 why = f"too short ({len(quote)} chars; copy at least {MIN_NOTE_QUOTE_CHARS}, the whole sentence)"
@@ -352,11 +406,16 @@ class TableStore:
                        "that page; do not reword, shorten inside, or join separate lines)")
             else:
                 self.notes.append((quote, url))
+                if tied:
+                    self.item_quotes.setdefault(tied, []).append(len(self.notes) - 1)
+                    self.item_not_found.pop(tied, None)
                 kept += 1
                 continue
             self.rejected += 1
-            out.append(f"- rejected: {why}: {quote[:80]!r}")
-        return "\n".join([f"Quotes kept: {kept} (now {len(self.notes)} of {self.max_notes})."] + out)
+            out.append(f"- rejected: {why}: {quote!r}")
+        status = self.items_status()
+        return "\n".join([f"Quotes kept: {kept} (now {len(self.notes)} of {self.max_notes})."] + out
+                         + ([status] if status else []))
 
     # -- what the run reports -------------------------------------------------
 
@@ -419,12 +478,31 @@ class TableStore:
         if self.notes:
             parts.append(f"### {self.notes_heading}\nCopied word for word from the page named after each "
                          "quote; code found each quote on its page.\n"
-                         + "\n".join(f"- \"{quote}\" ({url})" for quote, url in self.notes))
+                         + "\n".join((f"- Q{i}. " if self.items else "- ") + f"\"{quote}\" ({url})"
+                                     for i, (quote, url) in enumerate(self.notes, 1)))
+        if self.items and parts:
+            lines = []
+            for n, item in enumerate(self.items, 1):
+                if self.item_quotes.get(n):
+                    lines.append(f"- {n}. {item}: found -- " + ", ".join(f"Q{i + 1}" for i in self.item_quotes[n]))
+                elif n in self.item_not_found:
+                    lines.append(f"- {n}. {item}: NOT FOUND -- {self.item_not_found[n]}")
+                else:
+                    lines.append(f"- {n}. {item}: NOT FOUND (no account given)")
+            parts.append("### The task's items\n" + "\n".join(lines))
         if not parts:
             return ""
         if self.could_not_find:
             parts.append(f"### Could not find\n{self.could_not_find}")
         return "\n\n".join(parts)
+
+
+def _item_number(value, count: int) -> int:
+    try:
+        n = int(str(value).strip().lstrip("#"))
+    except (TypeError, ValueError):
+        return 0
+    return n if 1 <= n <= count else 0
 
 
 def _holds(cell: str, op: str, value: str) -> bool:

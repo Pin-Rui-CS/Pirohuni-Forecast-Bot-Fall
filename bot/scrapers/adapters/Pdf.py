@@ -142,13 +142,26 @@ def pdf_bytes_to_markdown(data: bytes) -> tuple[str, dict]:
     parsed_pages = min(page_count, MAX_PDF_PAGES)
 
     markdown = ""
+    pictures = 0
     extractor = "pymupdf4llm"
     try:
         import pymupdf4llm
 
-        markdown = pymupdf4llm.to_markdown(
-            doc, pages=list(range(parsed_pages)), show_progress=False
+        chunks = pymupdf4llm.to_markdown(
+            doc, pages=list(range(parsed_pages)), show_progress=False, page_chunks=True
         )
+        parts = []
+        for number, chunk in enumerate(chunks):
+            parts.append(chunk["text"])
+            page_number = int((chunk.get("metadata") or {}).get("page_number") or number + 1)
+            try:
+                markers = picture_markers(doc[page_number - 1], chunk.get("page_boxes"))
+            except Exception:  # noqa: BLE001 - a marker must never cost the page's text
+                markers = []
+            pictures += len(markers)
+            if markers:
+                parts.append("\n" + "\n".join(markers) + "\n\n")
+        markdown = "".join(parts)
     except Exception:
         markdown = ""
     finally:
@@ -167,7 +180,73 @@ def pdf_bytes_to_markdown(data: bytes) -> tuple[str, dict]:
         "page_count": page_count,
         "parsed_pages": parsed_pages,
         "extractor": extractor,
+        "pictures": pictures,
     }
+
+
+# A picture smaller than this (points; a page is 612 x 792) is a logo or an
+# icon, not a chart.
+MIN_PICTURE_WIDTH = 100
+MIN_PICTURE_HEIGHT = 60
+# How far from a picture its caption may sit (points).
+CAPTION_GAP = 40
+CAPTION_LINE_GAP = 6
+MAX_CAPTION_CHARS = 200
+
+
+def picture_markers(page, boxes: list[dict] | None) -> list[str]:
+    """One line per picture on a page: its page number and its caption.
+
+    The text extraction keeps a figure's caption but not the figure, so a
+    reader saw "Figure LO-2. Recent Lake Okeechobee stages with projected
+    stages..." and nothing to say a chart followed (Q47191, 2026-12-11: the
+    SFWMD report's projected stages for the forecast date sat in that chart).
+    The line tells an agent there is a picture to read with its "chart"
+    action, and which page to give it.
+
+    ``boxes`` is pymupdf4llm's page layout (class "picture", "caption",
+    "text"...). Without it, the page's raster images are used.
+    """
+    import pymupdf
+
+    if boxes:
+        pictures = [pymupdf.Rect(b["bbox"]) for b in boxes if b.get("class") == "picture"]
+        others = [pymupdf.Rect(b["bbox"]) for b in boxes
+                  if b.get("class") in ("caption", "text", "footnote", "section-header")]
+    else:
+        pictures = [pymupdf.Rect(info["bbox"]) for info in page.get_image_info()]
+        others = [pymupdf.Rect(block[:4]) for block in page.get_text("blocks")]
+    lines = []
+    for rect in pictures:
+        if rect.width < MIN_PICTURE_WIDTH or rect.height < MIN_PICTURE_HEIGHT:
+            continue
+        caption = _caption(page, rect, others)
+        lines.append(f"[Picture on page {page.number + 1} (a chart, map or photo; its image is not in "
+                     "this text)" + (f': "{caption}"' if caption else "") + "]")
+    return lines
+
+
+def _caption(page, picture, boxes) -> str:
+    """The text box just below the picture, else just above it, if it overlaps
+    the picture horizontally."""
+    below = [b for b in boxes if 0 <= b.y0 - picture.y1 <= CAPTION_GAP and _overlaps(b, picture)]
+    above = [b for b in boxes if 0 <= picture.y0 - b.y1 <= CAPTION_GAP and _overlaps(b, picture)]
+    if below:
+        box = min(below, key=lambda b: b.y0)
+        # A caption of two lines can come as two boxes.
+        for nxt in sorted(boxes, key=lambda b: b.y0):
+            if 0 <= nxt.y0 - box.y1 <= CAPTION_LINE_GAP and _overlaps(nxt, picture):
+                box = box | nxt
+    elif above:
+        box = max(above, key=lambda b: b.y1)
+    else:
+        return ""
+    text = " ".join(page.get_text("text", clip=box).split())
+    return text if len(text) <= MAX_CAPTION_CHARS else text[:MAX_CAPTION_CHARS].rsplit(" ", 1)[0] + "..."
+
+
+def _overlaps(box, picture) -> bool:
+    return min(box.x1, picture.x1) > max(box.x0, picture.x0)
 
 
 def _pypdf_text(data: bytes, parsed_pages: int) -> str:

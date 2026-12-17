@@ -34,23 +34,16 @@ import httpx
 
 from bot.llm import provider as llm_provider
 from bot.research.agents import loop
-from bot.research.agents.page_tools import (
-    FIND_CONTEXT,
-    MAX_URLS_PER_FETCH,
-    TEXT_CHARS,
-    USER_AGENT,
-    PageReader,
-    host_of,
-)
+from bot.research.agents.page_tools import TEXT_CHARS, USER_AGENT, PageReader, actions_guide, host_of
 from bot.trace import source_ledger
 
 logger = logging.getLogger(__name__)
 
 SECTION_NAME = "Focused Artifact Retry (Resolution Source Explorer)"
 LABEL = "source-explorer"
-MAX_TURNS = int(os.getenv("SOURCE_EXPLORER_MAX_TURNS", "8"))
+MAX_TURNS = int(os.getenv("SOURCE_EXPLORER_MAX_TURNS", "12"))
 MAX_PAGES = int(os.getenv("SOURCE_EXPLORER_MAX_PAGES", "60"))
-WALL_SECONDS = float(os.getenv("SOURCE_EXPLORER_TIMEOUT_SECONDS", "1500"))
+WALL_SECONDS = float(os.getenv("SOURCE_EXPLORER_TIMEOUT_SECONDS", "1800"))
 MAX_START_URLS = 25
 # Pages that may use the Fetcher's Firecrawl rung. Since 2026-11-13 a page the
 # plain download cannot get goes to the Fetcher; on Q46726 that day every
@@ -105,6 +98,14 @@ def _task_lines(gap: dict | None) -> str:
             + (f"\nWhat it did find: {found}" if found else ""))
 
 
+def _where(hosts: set[str]) -> str:
+    """Which sites the explorer's fetch may read, for the shared actions guide."""
+    return (f"from the source's sites\n      ({', '.join(sorted(hosts))}) and from any other site their pages' "
+            "code calls -- a map or\n      tracker page often loads its data from another site's API (JSON) "
+            "after the page opens; such a\n      page lists those addresses, the settings in its code (base "
+            "addresses, ids) and its address\n      templates")
+
+
 def _system_prompt(*, title: str, resolution_criteria: str, fine_print: str,
                    artifact_check: dict | None, start_urls: list[str], hosts: set[str],
                    today: str) -> str:
@@ -124,38 +125,14 @@ a text scraper never sees it. Your tools read all three:
 
 Reply with exactly ONE JSON object per turn, nothing else:
 
-  {{"action": "fetch", "urls": ["...", ...], "columns": ["optional", "column", "names"]}}
-      Fetches up to {MAX_URLS_PER_FETCH} pages or documents ({MAX_PAGES} in total) from the source's sites
-      ({', '.join(sorted(hosts))}) and from any other site their pages' code calls -- a map or
-      tracker page often loads its data from another site's API (JSON) after the page opens; such a
-      page lists those addresses, the settings in its code (base addresses, ids) and its address
-      templates. For each page you get a short visible-text excerpt, its full text
-      length, and a summary of every data table embedded in its source: rows, columns, value
-      counts, first and last rows. Rows dated after today are marked FUTURE (the source's own
-      forecast or schedule). Tables are named P<page>.T<n>. Each page also lists the same-site
-      links it contains that you have not been shown yet. With "columns", only tables having ALL
-      those columns are shown -- use it when fetching many similar pages. A document (PDF,
-      Word, Excel, PowerPoint) comes back as an excerpt of its text; a data file (CSV, TSV,
-      JSON) as a table.
-  {{"action": "text", "url": "...", "from": 0}}
-      The full visible text of one page or document, {TEXT_CHARS:,} characters at a time ("from" is
-      the character to start at; the reply says where the next part starts). Fetches the page
-      first if you have not yet. Use it when the excerpt suggests the value is written in the
-      text rather than held in a table.
+{actions_guide(MAX_PAGES, where=_where(hosts))}
   {{"action": "source", "url": "...", "from": 0}}
       The page's raw source as downloaded (HTML, XML, JSON), {TEXT_CHARS:,} characters at a time.
       The visible text is made by code and can lose things: use this when it looks incomplete --
       leftover markup, dates or values you expected are missing, or far fewer characters of text
-      than the page has bytes. Not available for documents (PDF, Word, Excel).
-  {{"action": "find", "url": "...", "word": "..."}}
-      Every place a word occurs in a page's raw source (a document's text), with
-      {FIND_CONTEXT} characters either side. Use it on large pages and scripts (a site's .js file can be
-      millions of characters) to find an API address, an id or a field name instead of paging
-      through "source".
-  {{"action": "rows", "table": "P1.T2", "contains": "optional word"}}
-      Every row of one table (of a very long one, its most recent rows). With "contains", only
-      the rows holding that word (any case) and how many there are -- use it to check whether
-      an item is listed; zero matching rows in a complete list is itself a finding.
+      than the page has bytes. Not available for documents (PDF, Word, Excel). On a site's .js file
+      (it can be millions of characters) use "find" for an API address, an id or a field name
+      instead of paging through "source".
   {{"action": "final", "report": "..."}}
       Ends the research with your report (markdown).
 
@@ -220,9 +197,22 @@ async def explore(*, title: str, resolution_criteria: str, fine_print: str = "",
         async def rows(action: dict) -> str:
             return pages.rows(str(action.get("table")), str(action.get("contains") or ""))
 
+        async def chart(action: dict) -> str:
+            return await pages.chart(client, str(action.get("url") or ""), loop.int_arg(action, "page") or None,
+                                     list(action.get("values") or []))
+
+        async def api_docs(action: dict) -> str:
+            return await pages.api_docs(client, action.get("api") or "", action.get("need") or "",
+                                        action.get("endpoint") or "", action.get("under") or "")
+
+        async def api(action: dict) -> str:
+            return await pages.api(client, action.get("url") or "", action.get("params"),
+                                   bool(action.get("all_pages")), bool(action.get("allow_unlisted")), today)
+
         outcome = await loop.run(
             system=system,
-            handlers={"fetch": fetch, "text": text, "source": source, "find": find, "rows": rows},
+            handlers={"fetch": fetch, "text": text, "source": source, "find": find, "rows": rows,
+                      "chart": chart, "api_docs": api_docs, "api": api},
             label=LABEL, trace_stage="explore", trace_name="source explorer",
             max_turns=MAX_TURNS, wall_seconds=WALL_SECONDS,
             meta=lambda: {"pages_fetched": len(pages.fetched)})

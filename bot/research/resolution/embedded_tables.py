@@ -28,6 +28,10 @@ A data file (CSV, TSV, JSON) is itself the table. Question 46516 (2026-10-30):
 the explorer fetched C3S's November series CSV, 1940-2025, holding the record
 to beat, and got "0 embedded tables" plus a 700-char excerpt of the file's
 header comments.
+
+So is a table written as columns of plain text, in a <pre> block or a text
+report. Question 47191 (2026-12-10): the USACE Lake Okeechobee year pages are
+one such table each; see _text_tables.
 """
 from __future__ import annotations
 
@@ -267,6 +271,144 @@ def _delimited_table(text: str) -> tuple[list[dict], str] | None:
     return rows, " / ".join(notes)[:MAX_NOTES_CHARS]
 
 
+# A <pre> block's text; a page may never close it (the USACE lake reports don't).
+PRE_BLOCK = re.compile(r"<pre\b[^>]*>(.*?)(?:</pre\s*>|\Z)", re.S | re.I)
+TAG = re.compile(r"<[^>]+>")
+# A ruler between a header and its rows: "____|____", "-----+-----", "=====".
+RULE_LINE = re.compile(r"^[\s_\-=+|:]*[_\-=]{3,}[\s_\-=+|:]*$")
+# Columns lined up by spaces: gaps of 2+ spaces keep a multi-word label in one
+# cell ("MONTH TO DATE"); single spaces split a data file whose columns touch
+# ("2026 12 10 07 40 210  9.0"). Gaps are tried first, single spaces only when
+# gaps give no table: read by single spaces, an NWS climate report's
+# "MONTH TO DATE" row became three cells and put a record year in a value column.
+SPACE_SPLITS = {"gaps": re.compile(r"\s{2,}"), "words": re.compile(r"\s+")}
+MAX_CONTEXT_LINES = 3
+# Marks a data file writes for a missing value (NDBC "MM", USACE "-NR-", "-999").
+MISSING_MARK = re.compile(r"^(?:MM|M|NA|N/A|-N/A-|-NR-|NaN|-+|\*|-?9+(?:\.9+)?)$", re.I)
+# A table of contents ("2.1 Augmented BNF ........ 14") is not data.
+LEADER_DOTS = re.compile(r"\.{5,}")
+# One page may hold many small tables (a status report of station blocks); past
+# this many, the ones with the most rows are kept.
+MAX_TEXT_TABLES = 25
+# A header cell that is a number other than a year or a YYYYMMDD date is data.
+_HEADER_NUMBER = re.compile(r"^(?:1[89]\d\d|20\d\d|(?:1[89]\d\d|20\d\d)(?:0[1-9]|1[0-2])(?:[0-2]\d|3[01]))$")
+
+
+def _text_cells(line: str, split: str) -> list[str] | None:
+    """The cells of one line split the given way, or None for a line that is not a row."""
+    stripped = line.strip()
+    if not stripped:
+        return None
+    if split in ("|", "\t"):
+        if split not in stripped:
+            return None
+        cells = [c.strip() for c in stripped.split(split)]
+        # Separators at the very edges of a row ("| a | b |") hold no cell.
+        if cells and not cells[0]:
+            cells = cells[1:]
+        if cells and not cells[-1]:
+            cells = cells[:-1]
+    else:
+        if "|" in stripped or "\t" in stripped:
+            return None
+        cells = SPACE_SPLITS[split].split(stripped)
+    return cells if len(cells) >= 2 else None
+
+
+def _run(lines: list[str], i: int, split: str) -> tuple[list[list[str]], int]:
+    """(rows of the run starting at line i, the line after it) for one way of splitting."""
+    header = _text_cells(lines[i], split)
+    if header is None:
+        return [], i + 1
+    run, j = [header], i + 1
+    while j < len(lines):
+        if RULE_LINE.match(lines[j]):
+            j += 1
+            continue
+        cells = _text_cells(lines[j], split)
+        if cells is None or len(cells) != len(header):
+            break
+        run.append(cells)
+        j += 1
+    return run, j
+
+
+def _text_tables(text: str) -> list[tuple[list[dict], str]]:
+    """(rows, context) of each table written as columns of plain text: a run of
+    >= MIN_ROWS + 1 lines split the same way ("|", tabs, or spaces) into the
+    same number of cells. The run's first line is the header; ruler lines
+    inside a run are skipped; a blank or differently shaped line ends it. A run
+    counts only if one of its columns is numbers, so prose, code and grammar in
+    a <pre> block are not read as tables.
+
+    Question 47191 (2026-12-10): the USACE year pages for Lake Okeechobee are
+    one <pre> block, 31 day rows by 12 month columns. Read as "0 embedded
+    tables" and a 700-char excerpt, a specialist agent took the page for cut
+    off after day 2 and filled 2 of the 11 years it was sent for.
+    """
+    lines = text[:MAX_SCAN_CHARS].splitlines()
+    out, i = [], 0
+    while i < len(lines):
+        if RULE_LINE.match(lines[i]):
+            i += 1
+            continue
+        stripped = lines[i].strip()
+        splits = ["|"] if "|" in stripped else ["\t"] if "\t" in stripped else ["gaps", "words"]
+        end = i + 1
+        for split in splits:
+            run, end = _run(lines, i, split)
+            # Comment lines ("# decimal monthly ...") are notes, not rows. A
+            # header written "#YY MM DD" (NDBC buoy files) is still a header.
+            run = run[:1] + [r for r in run[1:] if not r[0].startswith("#")]
+            if (len(run) > MIN_ROWS and _numeric_column(run[1:], len(run[0]))
+                    and not any(LEADER_DOTS.search(c) for r in run for c in r)
+                    and (split != "words" or _columns_line_up(run[1:], len(run[0])))):
+                out.append((len(run), _text_table(run, lines[max(0, i - 6):i])))
+                break
+        i = max(end, i + 1)
+    if len(out) > MAX_TEXT_TABLES:
+        keep = {id(t) for t in sorted(out, key=lambda t: -t[0])[:MAX_TEXT_TABLES]}
+        out = [t for t in out if id(t) in keep]
+    return [table for _, table in out]
+
+
+def _numeric_column(body: list[list[str]], width: int) -> bool:
+    return any(sum(bool(_NUMERIC.match(r[c])) for r in body) >= 0.8 * len(body) for c in range(width))
+
+
+def _columns_line_up(body: list[list[str]], width: int) -> bool:
+    """Whether each column of a table split at single spaces holds one kind of
+    value: numbers (or missing-value marks) in every row, or words in every
+    row. A row whose label is several words ("MONTH TO DATE") shifts its
+    numbers into other columns and mixes them."""
+    for c in range(width):
+        numeric = sum(bool(_NUMERIC.match(r[c]) or MISSING_MARK.match(r[c])) for r in body)
+        if 0 < numeric < len(body):
+            return False
+    return True
+
+
+def _text_table(run: list[list[str]], before: list[str]) -> tuple[list[dict], str]:
+    header, body = run[0], run[1:]
+    if header[0] == "#":
+        header = []   # a comment line: its words do not line up with the columns
+    elif any(_NUMERIC.match(h) and not _HEADER_NUMBER.match(h) for h in header):
+        header, body = [], run   # the first line is data, not column names
+    names, seen = [], Counter()
+    for k in range(len(run[0])):
+        name = (header[k] if header else "") or f"column {k + 1}"
+        seen[name] += 1
+        names.append(name if seen[name] == 1 else f"{name} ({seen[name]})")
+    context = [line.strip() for line in before if line.strip() and not RULE_LINE.match(line)]
+    return ([dict(zip(names, cells)) for cells in body],
+            " / ".join(context[-MAX_CONTEXT_LINES:])[:MAX_NOTES_CHARS])
+
+
+def _pre_texts(page_html: str) -> list[str]:
+    """The text of each <pre> block, tags removed, line breaks kept."""
+    return [html_module.unescape(TAG.sub("", block)) for block in PRE_BLOCK.findall(page_html[:MAX_SCAN_CHARS])]
+
+
 MAX_XML_CELL = 300
 
 
@@ -429,16 +571,21 @@ def _html_tables(page_html: str) -> list[tuple[list[dict], str]]:
 
 def extract_tables(url: str, page_html: str, id_prefix: str = "T") -> list[Table]:
     """Every table in one page, in page order, de-duplicated: the page's HTML
-    tables, then the JSON arrays in its scripts; or a data file (CSV, TSV,
-    JSON, XML) itself."""
+    tables and the column tables in its <pre> blocks, then the JSON arrays in
+    its scripts; or a data file (CSV, TSV, JSON, XML) itself, or the column
+    tables of a plain-text report."""
     tables, seen, candidates = [], set(), []
     markup = bool(MARKUP.search(page_html[:5000]))
     if markup:
         candidates.extend(_html_tables(page_html))
+        for text in _pre_texts(page_html):
+            candidates.extend(_text_tables(text))
     else:
         delimited = _delimited_table(page_html)
         if delimited:
             candidates.append(delimited)
+        elif page_html.lstrip("﻿ \t\r\n")[:1] not in ("{", "[", "<"):
+            candidates.extend(_text_tables(page_html))   # a plain-text report
     # An XML data file (a filing's data table, a feed): its repeated records.
     if not markup or page_html.lstrip("﻿ \t\r\n").startswith("<?xml"):
         candidates.extend(_xml_records(page_html))
@@ -522,7 +669,7 @@ STOP_WORDS = {
     "january", "february", "march", "april", "june", "july", "august", "september", "october",
     "november", "december",
 }
-_NUMERIC = re.compile(r"^-?\d+(?:[.,]\d+)?%?$")
+_NUMERIC = re.compile(r"^[-+]?\d+(?:[.,]\d+)?%?$")
 
 
 def _is_id_or_order_column(name: str) -> bool:

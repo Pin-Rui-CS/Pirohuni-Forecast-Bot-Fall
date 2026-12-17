@@ -26,6 +26,10 @@ import json
 import logging
 from typing import Any
 
+import httpx
+
+from bot.research.agents import api_caller
+from bot.research.agents.api_caller import KNOWN_APIS, USER_AGENT, ApiCaller, known_api_for
 from bot.research.apiagent import apiagent_bridge
 from bot.trace import call_log
 from bot.llm import provider as llm_provider
@@ -38,7 +42,57 @@ logger = logging.getLogger(__name__)
 
 SECTION_NAME = "Public Data APIs"
 LABEL = "apiagent"
-DEFAULT_MAX_STEPS = 6
+DEFAULT_MAX_STEPS = 10
+# Characters of one api_docs / api result the model sees (the kit's own tools
+# keep their own per-turn budget).
+MAX_FULL_API_CHARS = 12_000
+
+# The kit's connector for a site covers a few of its endpoints; the site's
+# whole API is reachable through the "api_docs" / "api" tools. Connector id ->
+# the host api_caller knows the API by (2026-12-17, Q47206: the Metaculus
+# connector could not count a tournament's resolved questions; the API can).
+FULL_API_HOSTS = {
+    "metaculus": "metaculus.com", "fred": "api.stlouisfed.org", "clinicaltrials": "clinicaltrials.gov",
+    "kalshi": "api.elections.kalshi.com", "github": "api.github.com",
+    "federal_register": "federalregister.gov", "fdic_failures": "api.fdic.gov",
+    "launch_library": "ll.thespacedevs.com",
+}
+
+FULL_API_TOOLS = [
+    {"type": "function", "function": {
+        "name": "api_docs",
+        "description": (
+            "Read a site's whole API, not just the connector above: where its machine-readable spec "
+            "comes from and how current it is, the endpoints that best match 'need', and the WHOLE API: "
+            "every endpoint with its parameters (long ones in parts, with 'from'). Give "
+            "'endpoint' for one endpoint's parameters and allowed values, or 'under' for every "
+            "endpoint under a path. Verified specs: " + ", ".join(a.name for a in KNOWN_APIS if a.spec_url)
+            + ". The bot holds keys for " + ", ".join(a.name for a in KNOWN_APIS if a.key_env)
+            + " and adds them itself. Use it when a connector cannot give what you need (a count, "
+            "a filter, a field it leaves out)."),
+        "parameters": {"type": "object", "properties": {
+            "api": {"type": "string", "description": "A site (metaculus.com), its API docs page or its spec address."},
+            "need": {"type": "string", "description": "What you want from the API, in words."},
+            "endpoint": {"type": "string", "description": "Optional: one endpoint path, e.g. /api/posts/."},
+            "under": {"type": "string", "description": "Optional: list every endpoint under this path."},
+            "from": {"type": "integer", "description": "Optional: where to go on reading a long API text."},
+        }, "required": ["api"]}}},
+    {"type": "function", "function": {
+        "name": "api",
+        "description": (
+            "One GET request to any API, checked against its spec: a parameter or value the spec does "
+            "not list is refused, because APIs ignore a wrong one silently and return unfiltered data "
+            "('allow_unlisted': true sends it anyway and checks whether it changed the reply). "
+            "'all_pages': true reads every page of a list and gives the item count -- the way to "
+            "count the items that match a filter. Never write a key; the bot adds its own."),
+        "parameters": {"type": "object", "properties": {
+            "url": {"type": "string", "description": "The full address of the endpoint."},
+            "params": {"type": "object", "description": "Query parameters, name -> value."},
+            "all_pages": {"type": "boolean"},
+            "allow_unlisted": {"type": "boolean"},
+        }, "required": ["url"]}}},
+]
+FULL_API_TOOL_NAMES = {t["function"]["name"] for t in FULL_API_TOOLS}
 
 
 def _qwen_route() -> llm_provider.Route | None:
@@ -47,6 +101,48 @@ def _qwen_route() -> llm_provider.Route | None:
     if route.endpoint.label != "SoCLaaS" or not llm_provider.api_key_for(route.endpoint):
         return None
     return route
+
+
+def _add_full_api_notes(output: dict[str, Any]) -> None:
+    """Tell the model, on a find_apis candidate, that the site's whole API is
+    reachable too (the connector covers a few endpoints)."""
+    for candidate in output.get("candidates") or []:
+        if isinstance(candidate, dict) and candidate.get("id") in FULL_API_HOSTS:
+            candidate["fullApi"] = (f"this connector covers part of the API; for anything else, "
+                                    f"api_docs with api=\"{FULL_API_HOSTS[candidate['id']]}\"")
+
+
+async def _full_api_tool(caller: ApiCaller, client: httpx.AsyncClient, call: dict[str, Any]) -> dict[str, Any]:
+    """Run an api_docs or api call in Python (api_caller), not through the kit."""
+    args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    if call["name"] == "api_docs":
+        text = await caller.docs(client, str(args.get("api") or ""), need=str(args.get("need") or ""),
+                                 endpoint=str(args.get("endpoint") or ""), under=str(args.get("under") or ""))
+        full = text
+        if caller.last_listing and api_caller.full_listing_shown(text) is False:
+            # The listing was too long to show whole: the whole API follows.
+            full = text + "\n\n" + caller.last_listing[1]
+        raw_from = str(args.get("from") or "0")
+        begin = int(raw_from) if raw_from.isdigit() else 0
+        part = full[begin:begin + MAX_FULL_API_CHARS]
+        if begin == 0 and len(part) == len(full):
+            return {"docs": full}
+        out = {"docs": part, "chars": f"{begin:,}-{begin + len(part):,} of {len(full):,}"}
+        if begin + len(part) < len(full):
+            out["next"] = f'call api_docs again with the same "api" and "from": {begin + len(part)} for the rest'
+        return out
+    params = args.get("params") if isinstance(args.get("params"), dict) else {}
+    reply = await caller.call(client, str(args.get("url") or ""), params,
+                              all_pages=bool(args.get("all_pages")), allow_unlisted=bool(args.get("allow_unlisted")))
+    if not reply.ok:
+        return {"url": reply.display_url, "error": reply.error[:MAX_FULL_API_CHARS]}
+    text = reply.text
+    if len(text) > MAX_FULL_API_CHARS:
+        text = text[:MAX_FULL_API_CHARS] + f" ... (cut; {len(reply.text):,} chars in all)"
+    host = known_api_for(reply.display_url)
+    return {"api": host.name if host else "", "url": reply.display_url, "items": reply.items,
+            "pages": reply.pages, "notes": reply.notes, "reply": text,
+            "retrievedAt": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
 
 
 def build_question_message(*, title: str, resolution_criteria: str, fine_print: str,
@@ -124,6 +220,11 @@ def _log_data_call(call: dict[str, Any], output: dict[str, Any]) -> None:
 
 
 def _call_line(call: dict[str, Any], output: dict[str, Any]) -> str | None:
+    if call.get("name") == "api":
+        if output.get("error"):
+            return f"- API {output.get('url', '?')}: FAILED -- {str(output['error'])[:160]}"
+        count = f"{output['items']} items" if output.get("items") is not None else "not a list"
+        return f"- API (full): {count}, {output.get('pages', 1)} page(s) -- {output.get('url', '')}"
     if call.get("name") != "call_api":
         return None
     api = output.get("api") or (call.get("args") or {}).get("api", "?")
@@ -135,6 +236,9 @@ def _call_line(call: dict[str, Any], output: dict[str, Any]) -> str | None:
 
 
 def _raw_block(output: dict[str, Any], limit: int = 4000) -> str:
+    if "reply" in output:  # the full-API tool
+        notes = "\n".join(output.get("notes") or [])
+        return f"### {output.get('url', '')}\n{notes}\n```json\n{str(output['reply'])[:limit]}\n```"
     rows = json.dumps(output.get("rows") or [], ensure_ascii=False)
     if len(rows) > limit:
         rows = rows[:limit] + " ... (cut)"
@@ -168,7 +272,8 @@ async def run_apiagent_research(
     if not spec.get("ok"):
         logger.info("[apiagent] skipped: spec failed: %s", spec.get("error"))
         return None
-    tools = [{"type": "function", "function": d} for d in spec["definitions"]]
+    tools = [{"type": "function", "function": d} for d in spec["definitions"]] + FULL_API_TOOLS
+    caller = ApiCaller()
 
     messages: list[dict[str, Any]] = [{"role": "user", "content": build_question_message(
         title=title, resolution_criteria=resolution_criteria, fine_print=fine_print,
@@ -195,81 +300,102 @@ async def run_apiagent_research(
             request_payload=payload, validate_response=_validate)
 
     last_step: int | None = None
-    for step in range(max_steps):
-        last = step == max_steps - 1
-        try:
-            response = await ask(step, last)
-        except HardLimitExceededError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - one bad step must not lose the data
-            # 45412, 2026-09-26: a mid-loop step came back empty and the whole
-            # agent was lost with the Treasury rows it had already fetched.
-            # Ask once more, tools removed, for an answer from what is in hand.
-            logger.warning("[apiagent] step %d failed (%s); asking for a final answer",
-                           step, exc)
-            if fetched and not last:
-                try:
-                    response = await ask(step, True)
-                except HardLimitExceededError:
-                    raise
-                except Exception as retry_exc:  # noqa: BLE001
-                    logger.warning("[apiagent] final answer failed too: %s", retry_exc)
+    http_client = httpx.AsyncClient(headers={"User-Agent": USER_AGENT})
+    try:
+        for step in range(max_steps):
+            last = step == max_steps - 1
+            try:
+                response = await ask(step, last)
+            except HardLimitExceededError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - one bad step must not lose the data
+                # 45412, 2026-09-26: a mid-loop step came back empty and the whole
+                # agent was lost with the Treasury rows it had already fetched.
+                # Ask once more, tools removed, for an answer from what is in hand.
+                logger.warning("[apiagent] step %d failed (%s); asking for a final answer",
+                               step, exc)
+                if fetched and not last:
+                    try:
+                        response = await ask(step, True)
+                    except HardLimitExceededError:
+                        raise
+                    except Exception as retry_exc:  # noqa: BLE001
+                        logger.warning("[apiagent] final answer failed too: %s", retry_exc)
+                        break
+                else:
                     break
-            else:
+            message = response.choices[0].message
+            text = (message.content or "").strip()
+            # A model that writes a tool request out as text has not answered.
+            answer = ("" if _is_tool_request_text(text) else text) or answer
+            calls = [{"id": c.id, "name": c.function.name,
+                      "args": _parse_args(c.function.arguments)}
+                     for c in (getattr(message, "tool_calls", None) or [])]
+            if not calls:
                 break
-        message = response.choices[0].message
-        text = (message.content or "").strip()
-        # A model that writes a tool request out as text has not answered.
-        answer = ("" if _is_tool_request_text(text) else text) or answer
-        calls = [{"id": c.id, "name": c.function.name,
-                  "args": _parse_args(c.function.arguments)}
-                 for c in (getattr(message, "tool_calls", None) or [])]
-        if not calls:
-            break
 
-        messages.append({"role": "assistant", "content": text or None, "tool_calls": [
-            {"id": c["id"], "type": "function",
-             "function": {"name": c["name"], "arguments": json.dumps(c["args"])}}
-            for c in calls]})
-        step_result = await apiagent_bridge.dispatch_tools(calls, chars_spent)
-        if not step_result.get("ok"):
-            logger.warning("[apiagent] step %d tools failed: %s", step, step_result.get("error"))
-            break
-        chars_spent += int(step_result.get("charsReturned") or 0)
-        outputs = {r.get("id"): r.get("output") or {} for r in step_result.get("results") or []}
-        for call in calls:
-            output = outputs.get(call["id"], {"error": "no result returned"})
-            messages.append({"role": "tool", "tool_call_id": call["id"],
-                             "content": json.dumps(output, ensure_ascii=False)})
-            line = _call_line(call, output)
-            if line:
-                call_lines.append(line)
-            if call["name"] == "call_api":
-                sources.record("api_agent", output.get("url") or f"{output.get('api', '')} {json.dumps(call.get('args'))[:300]}",
-                               json.dumps(output, ensure_ascii=False, default=str),
-                               status="failed" if output.get("error") else "ok",
-                               meta={"api": output.get("api"), "args": call.get("args")}, content_type="application/json")
-            if call["name"] == "call_api" and not output.get("error"):
-                fetched += 1
-                retrieved.append(output)
-                if output.get("url"):
-                    source_ledger.record_url_event(
-                        output["url"], source_ledger.ROLE_SCRAPED,
-                        engine=f"apiagent:{output.get('api', '')}", ok=True,
-                        chars=len(json.dumps(output.get("rows") or [])),
-                        round_label="single pass")
-        for call in calls:
-            if call["name"] == "call_api":
-                _log_data_call(call, outputs.get(call["id"]) or {})
-        research_trace.emit(
-            "apiagent", f"step {step}",
-            {"calls": calls, "outputs": outputs, "chars_spent": chars_spent},
-            meta={"step": step, "calls": len(calls)},
-            reads=[research_trace.ref_doc(f"apiagent:{last_step}")] if last_step is not None
-            else research_trace.feeds(),
-            writes=[research_trace.ref_doc(f"apiagent:{step}")], kind="model")
-        last_step = step
-        research_trace.mark_output([research_trace.ref_doc(f"apiagent:{step}")])
+            messages.append({"role": "assistant", "content": text or None, "tool_calls": [
+                {"id": c["id"], "type": "function",
+                 "function": {"name": c["name"], "arguments": json.dumps(c["args"])}}
+                for c in calls]})
+            kit_calls = [c for c in calls if c["name"] not in FULL_API_TOOL_NAMES]
+            outputs: dict[Any, dict[str, Any]] = {}
+            if kit_calls:
+                step_result = await apiagent_bridge.dispatch_tools(kit_calls, chars_spent)
+                if not step_result.get("ok"):
+                    logger.warning("[apiagent] step %d tools failed: %s", step, step_result.get("error"))
+                    break
+                chars_spent += int(step_result.get("charsReturned") or 0)
+                outputs = {r.get("id"): r.get("output") or {} for r in step_result.get("results") or []}
+            for call in calls:
+                if call["name"] in FULL_API_TOOL_NAMES:
+                    try:
+                        outputs[call["id"]] = await _full_api_tool(caller, http_client, call)
+                    except Exception as exc:  # noqa: BLE001 - a tool error goes back to the model
+                        outputs[call["id"]] = {"error": f"{type(exc).__name__}: {exc}"[:500]}
+                elif call["name"] == "find_apis":
+                    _add_full_api_notes(outputs.get(call["id"]) or {})
+            for call in calls:
+                output = outputs.get(call["id"], {"error": "no result returned"})
+                messages.append({"role": "tool", "tool_call_id": call["id"],
+                                 "content": json.dumps(output, ensure_ascii=False)})
+                line = _call_line(call, output)
+                if line:
+                    call_lines.append(line)
+                if call["name"] == "call_api":
+                    sources.record("api_agent", output.get("url") or f"{output.get('api', '')} {json.dumps(call.get('args'))[:300]}",
+                                   json.dumps(output, ensure_ascii=False, default=str),
+                                   status="failed" if output.get("error") else "ok",
+                                   meta={"api": output.get("api"), "args": call.get("args")}, content_type="application/json")
+                if call["name"] == "api":
+                    sources.record("agent_api", output.get("url") or json.dumps(call.get("args"))[:300],
+                                   output.get("reply") or output.get("error") or "",
+                                   status="failed" if output.get("error") else "ok",
+                                   meta={"agent": LABEL, "items": output.get("items"), "pages": output.get("pages")},
+                                   content_type="application/json")
+                if call["name"] in ("call_api", "api") and not output.get("error"):
+                    fetched += 1
+                    retrieved.append(output)
+                    if output.get("url"):
+                        source_ledger.record_url_event(
+                            output["url"], source_ledger.ROLE_SCRAPED,
+                            engine=f"apiagent:{output.get('api', '')}", ok=True,
+                            chars=len(json.dumps(output.get("rows") or [])),
+                            round_label="single pass")
+            for call in calls:
+                if call["name"] == "call_api":
+                    _log_data_call(call, outputs.get(call["id"]) or {})
+            research_trace.emit(
+                "apiagent", f"step {step}",
+                {"calls": calls, "outputs": outputs, "chars_spent": chars_spent},
+                meta={"step": step, "calls": len(calls)},
+                reads=[research_trace.ref_doc(f"apiagent:{last_step}")] if last_step is not None
+                else research_trace.feeds(),
+                writes=[research_trace.ref_doc(f"apiagent:{step}")], kind="model")
+            last_step = step
+            research_trace.mark_output([research_trace.ref_doc(f"apiagent:{step}")])
+    finally:
+        await http_client.aclose()
 
     if not fetched:
         logger.info("[apiagent] no section: no successful data call (answer=%d chars)",

@@ -10,6 +10,7 @@ modules is stored once while all three retrievals are listed.
 Routes (who calls ``record``):
   page        bot.scrapers.fetch.fetch_page: the extracted text every fetch caller got
   agent_page  bot.research.agents.page_tools: pages the agents downloaded directly
+  agent_chart bot.research.agents.page_tools: values a model read off a chart image
   http        bot.trace.call_log: the body of every other non-model HTTP response that
               is text, JSON or XML (search results, AskNews articles, market and data
               APIs, Wayback lookups). Raw downloads made inside the two routes above

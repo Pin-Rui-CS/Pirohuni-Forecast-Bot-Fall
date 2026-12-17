@@ -28,7 +28,7 @@ import logging
 import os
 
 from bot.llm import provider as llm_provider
-from bot.research.agents.page_tools import PageReader
+from bot.research.agents.page_tools import PageReader, actions_guide
 from bot.research.history import history_builder
 from bot.research.history.table_store import MAX_COLUMNS, MAX_NOTE_QUOTE_CHARS, MIN_NOTE_QUOTE_CHARS, TableStore
 from bot.research.search import query_settings, search_service
@@ -40,13 +40,12 @@ SECTION_PREFIX = "Specialist Agent"
 LABEL = "specialist-agent"
 MAX_AGENTS = 2
 KINDS = ("table", "quotes")
-MAX_TURNS = int(os.getenv("SPECIALIST_MAX_TURNS", "10"))
+MAX_TURNS = int(os.getenv("SPECIALIST_MAX_TURNS", "14"))
 MAX_PAGES = int(os.getenv("SPECIALIST_MAX_PAGES", "15"))
 MAX_SEARCHES = int(os.getenv("SPECIALIST_MAX_SEARCHES", "4"))
 MAX_PAID_FETCHES = int(os.getenv("SPECIALIST_MAX_PAID_FETCHES", "3"))
 MAX_QUOTES = 12
-WALL_SECONDS = float(os.getenv("SPECIALIST_TIMEOUT_SECONDS", "900"))
-_MAX_TASK_CHARS = 400
+WALL_SECONDS = float(os.getenv("SPECIALIST_TIMEOUT_SECONDS", "1200"))
 
 
 def enabled() -> bool:
@@ -68,6 +67,9 @@ class Task:
     row_is: str = ""    # table only
     columns: tuple[str, ...] = ()
     queries: tuple[str, ...] = ()
+    # The separate facts a "quotes" task asks for, from the artifact check;
+    # empty = the agent lists them in its first action.
+    items: tuple[str, ...] = ()
 
     def short(self) -> str:
         return " ".join(self.task.split())[:70]
@@ -81,7 +83,8 @@ def parse_tasks(retry_plan: dict | None) -> list[Task]:
     for entry in entries if isinstance(entries, list) else []:
         if not isinstance(entry, dict) or len(tasks) >= MAX_AGENTS:
             continue
-        task = " ".join(str(entry.get("task") or "").split())[:_MAX_TASK_CHARS]
+        # Whole: a 400-char cut dropped the resolved count Q47206's task asked for.
+        task = " ".join(str(entry.get("task") or "").split())
         if not task:
             continue
         kind = str(entry.get("kind") or "").strip().lower()
@@ -92,9 +95,12 @@ def parse_tasks(retry_plan: dict | None) -> list[Task]:
         if kind not in KINDS:
             continue
         queries = tuple(str(q).strip() for q in entry.get("queries") or [] if str(q).strip())[:3]
-        tasks.append(Task(kind=kind, task=task, why=" ".join(str(entry.get("why") or "").split())[:300],
-                          row_is=" ".join(str(entry.get("row_is") or "").split())[:200] if kind == "table" else "",
-                          columns=columns if kind == "table" else (), queries=queries))
+        items = tuple(" ".join(str(i).split()) for i in entry.get("items") or []
+                      if isinstance(entry.get("items"), list) and str(i).strip())
+        tasks.append(Task(kind=kind, task=task, why=" ".join(str(entry.get("why") or "").split()),
+                          row_is=" ".join(str(entry.get("row_is") or "").split()) if kind == "table" else "",
+                          columns=columns if kind == "table" else (), queries=queries,
+                          items=items if kind == "quotes" else ()))
     return tasks
 
 
@@ -112,7 +118,15 @@ task but is not a row may be kept with "quotes" (below)."""
 word for word from a page you fetched: do not reword, shorten inside or join separate lines. Code
 checks each quote on its page; readers see only the quotes and their pages, never your words.
 Keep the date the page gives for the fact inside the quote when it is there. At most {MAX_QUOTES} quotes.
-If you find a table of values, you may also define a table ("plan") and copy its rows."""
+If you find a table of values, you may also define a table ("plan") and copy its rows.
+
+Your task may ask for several separate facts (ITEMS). {'They are listed for you below.' if task.items else
+'Your FIRST action lists them: {"action": "items", "items": ["each separate fact the task asks for", "..."]}.'}
+Tie every quote to its item: {{"url": "...", "quote": "...", "item": 2}}. Work through every item: a
+number that no page shows (how many of something, a total, a filtered count) may be in the site's API
+-- see "api_docs" and "api" with "all_pages". Finish only when each item has a quote, or say what you
+tried for it in the final action's "not_found"; a final that leaves an item unaccounted for is
+sent back once."""
     return f"""You are a specialist research step of a forecasting bot. Today is {today}.
 
 Question: {title}
@@ -137,19 +151,15 @@ Pages the bot's searches found:
 Reply with exactly ONE JSON object per turn, nothing else. Actions:
   {{"action": "search", "queries": ["..."]}}   web search, up to {history_builder.MAX_QUERIES_PER_SEARCH} queries a turn, {MAX_SEARCHES} in total.
       {history_builder._indent(query_settings.guide(), 6)}
-  {{"action": "fetch", "urls": ["..."]}}       read pages or documents ({MAX_PAGES} in total). Each result says
-      "read by:": the method that served the page. A Wayback snapshot is an archived copy that may be
-      older than the live page; a site reader's extract is not the page itself.
-  {{"action": "text", "url": "...", "from": 0}}   more of one page's text.
-  {{"action": "find", "url": "...", "word": "..."}}   every place a word occurs on a page.
-  {{"action": "rows", "table": "P1.T2", "contains": "optional word"}}   rows of a table on a page.
+{actions_guide(MAX_PAGES)}
   {{"action": "plan", "tables": [{{"id": "A", "title": "...", "row_is": "one ...", "columns": ["..."], "reason": "..."}}]}}
       define or change a table (say why in "reason"; the change is recorded).
   {{"action": "add_rows", "table": "A", "rows": [{{"values": {{"column": "value"}}, "url": "...", "quote": "..."}}]}}
   {{"action": "add_quotes", "quotes": [{{"url": "...", "quote": "..."}}]}}
   Any action may carry "add_rows": [{{"table": "A", "rows": [...]}}] and "quotes": [...] to save a turn.
-  {{"action": "final", "coverage": {{"A": {{"complete": false, "text": "..."}}}}, "could_not_find": "..."}}
-      ends the work: what the table covers, and what you looked for and did not get.
+  {{"action": "final", "coverage": {{"A": {{"complete": false, "text": "..."}}}}, "not_found": {{"<item number>": "what you tried"}}, "could_not_find": "..."}}
+      ends the work: what the table covers, each item you could not find and what you tried, and
+      anything else you looked for and did not get.
 
 You have {MAX_TURNS} turns. Rules:
 - Rows and quotes come only from pages you fetched in this run, copied exactly. Never from memory.
@@ -167,7 +177,7 @@ async def run(task: Task, *, title: str, resolution_criteria: str = "", fine_pri
     store = TableStore(pages.has_text, target_date, max_notes=MAX_QUOTES,
                        notes_heading="Quotes found" if task.kind == "quotes" else "Also noted while reading")
     budget = search_service.SearchBudget(MAX_SEARCHES)
-    tables = ([{"id": "A", "title": task.task[:120], "row_is": task.row_is, "columns": list(task.columns),
+    tables = ([{"id": "A", "title": task.task, "row_is": task.row_is, "columns": list(task.columns),
                 "why": task.why}] if task.kind == "table" else [])
     outcome = await history_builder.drive(
         system=_system_prompt(task=task, title=title, resolution_criteria=resolution_criteria,
@@ -177,7 +187,7 @@ async def run(task: Task, *, title: str, resolution_criteria: str = "", fine_pri
         trace_name=f"specialist agent: {task.short()}", search_reason="specialist agent",
         max_turns=MAX_TURNS, max_pages=MAX_PAGES, wall_seconds=WALL_SECONDS,
         tables=tables, queries=list(task.queries), set_up_by="the artifact check",
-        opening_note=f"Your task: {task.task}")
+        opening_note=f"Your task: {task.task}", items=list(task.items), track_items=task.kind == "quotes")
     logger.info("[specialist] %s (%s): %d turns, %d searches, %d pages, %d rows, %d quotes, %d rejected%s",
                 task.short(), task.kind, outcome.turns, budget.used, len(pages.fetched), store.row_count(),
                 len(store.notes), store.rejected, f"; stopped: {outcome.stopped}" if outcome.stopped else "")

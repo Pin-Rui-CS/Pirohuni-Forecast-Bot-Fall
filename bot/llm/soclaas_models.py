@@ -32,7 +32,7 @@ class SoclaasModel:
     model_id: str
     # Model names the gateway may put in a reply. The id itself always counts;
     # list any other name it answers with (DeepSeek answers "deepseek-v4.1-flash"
-    # requests as "deepseek-v4.1-flash-1017"). A reply naming any other model is refused.
+    # requests as "deepseek-v4.1-flash-1214"). A reply naming any other model is refused.
     reply_names: tuple[str, ...] = ()
     # reasoning_effort ladder, deepest first. The ladder starts at the first
     # rung ("deep") or the last ("light") and steps down on a failed attempt.
@@ -58,7 +58,9 @@ class SoclaasModel:
 SOCLAAS_MODELS: Final[dict[str, SoclaasModel]] = {m.model_id: m for m in (
     SoclaasModel(
         "deepseek-v4.1-flash",
-        reply_names=("deepseek-v4.1-flash-1017", "x-test-2"),
+        # The 1214 checkpoint replaced 1017 on the same id (2026-12-17); only
+        # 1214 is accepted, so a silent switch to another checkpoint is caught.
+        reply_names=("deepseek-v4.1-flash-1214", "x-test-2"),
         # The gateway rejects "medium" for DeepSeek V4.1 ("must be low, high,
         # xhigh, max, or an integer within [1, 100]"; 2026-10-20). It accepts
         # "none" (probe, 2026-10-22), but whether that stops thinking is
@@ -68,8 +70,9 @@ SOCLAAS_MODELS: Final[dict[str, SoclaasModel]] = {m.model_id: m for m in (
         # Validated with temperature 1 / top_p 0.95 (data/soclaas-model-
         # comparison); top_k is left out rather than sent untested.
         sampler={"temperature": 1, "top_p": .95},
-        quota_rate=(245_125.0, 930_500.0),  # 2026-10-22
-        note="DeepSeek V4.1 Flash (id 'x-test-2' until 2026-12-08); 1M-token context",
+        quota_rate=(194_472.0, 751_238.0),  # 2026-12-17, the 1214 checkpoint
+        note="DeepSeek V4.1 Flash 1214 (checkpoint 1017 until 2026-12-17; id 'x-test-2' until "
+             "2026-12-08); 1M-token context",
     ),
     # GLM and MiniMax (probe, 2026-11-02): the gateway accepted every effort
     # from "max" to "none", including ones /v1/models does not list for them,

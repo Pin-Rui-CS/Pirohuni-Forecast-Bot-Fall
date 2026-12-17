@@ -183,7 +183,7 @@ def reply_matches(requested: str, replied: str) -> bool:
     """True when ``replied`` is a name the gateway may use for ``requested``.
 
     Anything else -- the gateway silently serving a different model -- is still
-    refused. DeepSeek answers "deepseek-v4.1-flash" requests as "deepseek-v4.1-flash-1017",
+    refused. DeepSeek answers "deepseek-v4.1-flash" requests as "deepseek-v4.1-flash-1214",
     which its registry entry lists.
     """
     if replied == requested:
@@ -486,8 +486,17 @@ def _record(call_id, label, effort, outcome, start, state, error=None, model="")
     }
 
 
-def _chain_routes(route: llm_provider.Route) -> list[llm_provider.Route]:
+# Labels only the model asked for may serve: no fallback down the chain, and
+# its failure never marks SoCLaaS down for the question. "chart-reader"
+# (bot.research.agents.chart_reader) sends an image; of the chain's models only
+# the one it names was tested on reading charts (2026-12-15).
+ONE_MODEL_LABELS = frozenset({"chart-reader"})
+
+
+def _chain_routes(route: llm_provider.Route, label: str = "") -> list[llm_provider.Route]:
     """The route asked for, then a route for each later model in the chain."""
+    if label in ONE_MODEL_LABELS:
+        return [route]
     ids = soclaas_models.fallbacks_from(route.model_id)
     return [route] + [llm_provider.route_for_model(model_id) for model_id in ids[1:]]
 
@@ -521,13 +530,14 @@ async def run_async(route: llm_provider.Route, kwargs: dict[str, Any], *,
     _raise_if_down(label)
     call_id = uuid4().hex[:12]
     attempts: list[tuple[str, dict | None]] = []
-    routes = _chain_routes(route)
+    routes = _chain_routes(route, label)
     earlier: list[str] = []
     for index, model_route in enumerate(routes):
         last = index == len(routes) - 1
         try:
             return await _ladder_async(model_route, kwargs, label, call_id, attempts,
-                                       transport=transport, last_model=last)
+                                       transport=transport,
+                                       last_model=last and label not in ONE_MODEL_LABELS)
         except QwenRefused:
             raise
         except QwenLadderFailed as exc:
@@ -623,13 +633,14 @@ def run_sync(route: llm_provider.Route, kwargs: dict[str, Any], *,
     _raise_if_down(label)
     call_id = uuid4().hex[:12]
     attempts: list[tuple[str, dict | None]] = []
-    routes = _chain_routes(route)
+    routes = _chain_routes(route, label)
     earlier: list[str] = []
     for index, model_route in enumerate(routes):
         last = index == len(routes) - 1
         try:
             return _ladder_sync(model_route, kwargs, label, call_id, attempts,
-                                transport=transport, last_model=last)
+                                transport=transport,
+                                       last_model=last and label not in ONE_MODEL_LABELS)
         except QwenRefused:
             raise
         except QwenLadderFailed as exc:

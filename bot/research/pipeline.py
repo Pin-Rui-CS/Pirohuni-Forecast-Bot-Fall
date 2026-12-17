@@ -17,6 +17,7 @@ from bot.config import (
     ENABLE_RESOLUTION_SOURCE_RESEARCH,
 )
 from bot.llm.client import call_llm
+from bot.research.agents.api_caller import KNOWN_APIS
 from bot.llm.cost_manager import HardLimitExceededError, MonetaryCostManager
 from bot.research.search import query_settings, search_service, web_search
 # The near-duplicate test lives with the shared search function, which uses it
@@ -1060,7 +1061,14 @@ copied from them, checked by code. Send one when a missing fact needs that work:
   "table" -- rows that must be gathered from several pages or a long document (past values,
       past cases, a holding's quarter-by-quarter changes): say what one row is and give 2-6 columns.
   "quotes" -- one specific fact that is inside a page or document the searches cannot surface
-      (a figure deep in a report, a meeting's vote split, a stated date): say exactly what to find.
+      (a figure deep in a report, a meeting's vote split, a stated date): say exactly what to find,
+      and list each separate fact the agent must bring back in "items" (one per entry; the agent
+      accounts for every one). Facts that need different sources (a number counted from an API,
+      a figure in a report) go to separate agents when one is left to send. Name what is wanted,
+      not a page or address you have not seen work.
+Agents can also read a site's API (its spec, then GET requests, with the bot's keys where it
+holds them: {api_keys}) and count every item that matches a filter, so a task may be a number
+no page shows -- a count, a filtered list, a full history -- if the site has an API.
 Queries, agents, both or neither: choose what would change the forecast. Send no agent for what
 the research already holds, or for something that does not exist yet.
 
@@ -1085,7 +1093,7 @@ Return only valid JSON, retry_plan first:
   "retry_plan": {{
     "reasoning": "two to four sentences: what has been tried, what is still unresolved, and what would most change the forecast",
     "queries": [{{"query": "a focused web search", "why": "one line: the fact it should find"}}],
-    "agents": [{{"kind": "table" | "quotes", "task": "what to find, precisely", "why": "one line: how it would change the forecast", "row_is": "table only: one ...", "columns": ["table only"], "queries": ["optional: up to 3 searches to start from"]}}]
+    "agents": [{{"kind": "table" | "quotes", "task": "what to find, precisely", "why": "one line: how it would change the forecast", "row_is": "table only: one ...", "columns": ["table only"], "queries": ["optional: up to 3 searches to start from"], "items": ["quotes only: each separate fact to bring back"]}}]
   }},
   "resolution_value": "found" | "not_yet",
   "resolution_value_quote": "only when found: the resolution value as the research states it, with its date and source; otherwise empty string",
@@ -1310,7 +1318,7 @@ def _start_specialists(run_provider, artifact_check: dict | None, *, title: str,
     research_trace.emit(
         "specialist_decision", "specialist agents",
         {"asked": ((artifact_check or {}).get("retry_plan") or {}).get("agents") or [],
-         "started": [vars(t) | {"columns": list(t.columns), "queries": list(t.queries)} for t in tasks]
+         "started": [vars(t) | {"columns": list(t.columns), "queries": list(t.queries), "items": list(t.items)} for t in tasks]
          if specialist.enabled() else [],
          "enabled": specialist.enabled()},
         reads=[], shown=[research_trace.ref_doc("artifact_check:v1")], writes=[], kind="note", lane="*",
@@ -1633,6 +1641,7 @@ async def verify_required_artifact(
         max_retry_queries=_MAX_RETRY_QUERIES,
         max_agents=_MAX_SPECIALIST_AGENTS,
         search_settings=query_settings.guide(),
+        api_keys=", ".join(a.name for a in KNOWN_APIS if a.key_env),
     )
     try:
         response = await call_llm(
