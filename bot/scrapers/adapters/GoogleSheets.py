@@ -19,12 +19,7 @@ USER_AGENT = (
 # rendered grid happens to show — for the PLATracker ADIZ sheet that meant
 # rows truncated to early 2021, silently dropping the resolution-window data
 # (Q44267 post-mortem). The CSV export endpoint returns the actual data, so
-# this adapter fetches it directly and keeps the header plus the head and
-# tail of the sheet (trackers append recent rows at the bottom).
-MAX_HEAD_ROWS = 30
-MAX_TAIL_ROWS = 170
-MAX_CELL_CHARS = 80
-MAX_CONTENT_CHARS = 17_000
+# this adapter fetches it directly and keeps every row.
 
 _SPREADSHEET_ID_RE = re.compile(r"/spreadsheets/d/(?:e/)?([a-zA-Z0-9_-]+)")
 
@@ -88,9 +83,7 @@ class GoogleSheetsAdapter(UrlAdapter):
                 "",
                 f"Source URL: {url}",
                 f"Export URL: {export_url}",
-                f"Total data rows in sheet: {total_rows} (showing {kept_rows}; when truncated, "
-                f"the FIRST {MAX_HEAD_ROWS} and LAST {MAX_TAIL_ROWS} rows are kept — the tail "
-                f"holds the most recent entries in append-style trackers)",
+                f"Data rows in sheet: {total_rows} (all shown)",
                 "",
                 content,
             ]
@@ -114,56 +107,24 @@ def _parse_sheet_url(url: str) -> tuple[str, str]:
     return spreadsheet_id, re.sub(r"[^0-9]", "", gid)
 
 
-def _clip_cell(cell: str) -> str:
-    cell = re.sub(r"\s+", " ", str(cell or "")).strip()
-    if len(cell) > MAX_CELL_CHARS:
-        cell = cell[: MAX_CELL_CHARS - 1].rstrip() + "…"
-    return cell.replace("|", "\\|")
+def _cell(cell: str) -> str:
+    return re.sub(r"\s+", " ", str(cell or "")).strip().replace("|", "\\|")
 
 
 def _rows_to_markdown(rows: list[list[str]]) -> tuple[str, int, int]:
+    """(markdown table of every row, data rows, rows kept -- all of them)."""
     rows = [row for row in rows if any(str(cell).strip() for cell in row)]
     if not rows:
         return "[Sheet contained no non-empty rows.]", 0, 0
 
     header, data = rows[0], rows[1:]
-    total = len(data)
-    if total > MAX_HEAD_ROWS + MAX_TAIL_ROWS:
-        omitted = total - MAX_HEAD_ROWS - MAX_TAIL_ROWS
-        kept = (
-            data[:MAX_HEAD_ROWS]
-            + [[f"[... {omitted} rows omitted from the middle ...]"]]
-            + data[-MAX_TAIL_ROWS:]
-        )
-        kept_count = MAX_HEAD_ROWS + MAX_TAIL_ROWS
-    else:
-        kept = data
-        kept_count = total
-
-    width = max(len(header), *(len(row) for row in kept)) if kept else len(header)
-    header = [_clip_cell(cell) for cell in header] + [""] * (width - len(header))
+    width = max(len(header), *(len(row) for row in data)) if data else len(header)
+    header = [_cell(cell) for cell in header] + [""] * (width - len(header))
     lines = [
         "| " + " | ".join(cell or f"Column {i + 1}" for i, cell in enumerate(header)) + " |",
         "| " + " | ".join("---" for _ in range(width)) + " |",
     ]
-    for row in kept:
-        cells = [_clip_cell(cell) for cell in row] + [""] * (width - len(row))
+    for row in data:
+        cells = [_cell(cell) for cell in row] + [""] * (width - len(row))
         lines.append("| " + " | ".join(cells) + " |")
-
-    content = "\n".join(lines)
-    if len(content) > MAX_CONTENT_CHARS:
-        # Trim from the middle-forward so the tail (most recent rows) survives.
-        keep_head = lines[:2 + MAX_HEAD_ROWS]
-        tail_budget = MAX_CONTENT_CHARS - sum(len(line) + 1 for line in keep_head) - 60
-        tail_lines: list[str] = []
-        used = 0
-        for line in reversed(lines[2 + MAX_HEAD_ROWS:]):
-            if used + len(line) + 1 > tail_budget:
-                break
-            tail_lines.append(line)
-            used += len(line) + 1
-        content = "\n".join(
-            keep_head + ["[... additional rows omitted to fit size budget ...]"]
-            + list(reversed(tail_lines))
-        )
-    return content, total, kept_count
+    return "\n".join(lines), len(data), len(data)

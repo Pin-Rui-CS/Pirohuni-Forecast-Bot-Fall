@@ -119,8 +119,9 @@ Resolution criteria: {resolution_criteria}
 
 The bot already saw these pages on the site (scraped as markdown text, or returned by a search).
 The value may be written in a page's text, in a document the site links to (a PDF report, a
-spreadsheet), or kept in the data behind the site's maps and charts inside the page source, where
-a text scraper never sees it. Your tools read all three:
+spreadsheet), kept in the data behind the site's maps and charts inside the page source, where
+a text scraper never sees it, or shown only in a picture (a chart image, a figure in a PDF). Your
+tools read all four:
 {chr(10).join('- ' + u for u in start_urls)}
 
 Reply with exactly ONE JSON object per turn, nothing else:
@@ -197,9 +198,9 @@ async def explore(*, title: str, resolution_criteria: str, fine_print: str = "",
         async def rows(action: dict) -> str:
             return pages.rows(str(action.get("table")), str(action.get("contains") or ""))
 
-        async def chart(action: dict) -> str:
-            return await pages.chart(client, str(action.get("url") or ""), loop.int_arg(action, "page") or None,
-                                     list(action.get("values") or []))
+        async def image(action: dict) -> str:
+            return await pages.image(client, str(action.get("url") or ""), loop.int_arg(action, "page") or None,
+                                     list(action.get("values") or []), str(action.get("read") or ""))
 
         async def api_docs(action: dict) -> str:
             return await pages.api_docs(client, action.get("api") or "", action.get("need") or "",
@@ -212,7 +213,7 @@ async def explore(*, title: str, resolution_criteria: str, fine_print: str = "",
         outcome = await loop.run(
             system=system,
             handlers={"fetch": fetch, "text": text, "source": source, "find": find, "rows": rows,
-                      "chart": chart, "api_docs": api_docs, "api": api},
+                      "image": image, "api_docs": api_docs, "api": api},
             label=LABEL, trace_stage="explore", trace_name="source explorer",
             max_turns=MAX_TURNS, wall_seconds=WALL_SECONDS,
             meta=lambda: {"pages_fetched": len(pages.fetched)})

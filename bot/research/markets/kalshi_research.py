@@ -64,8 +64,6 @@ _FETCH_PAGE_LIMIT = 1000
 _MAX_FETCH_PAGES = 3
 _MAX_CANDIDATES_FOR_SCORING = 30
 _MIN_RELEVANCE_SCORE = 5.0
-_MAX_RULE_CHARS_FOR_SCORING = 220
-_MAX_RULE_CHARS = 1500
 
 # ---------------------------------------------------------------------------
 # Search query generation
@@ -367,7 +365,7 @@ def _parse_market(raw: dict) -> dict | None:
     # question's own source and called it "Related only".
     rules = "\n".join(_unique_nonempty([
         re.sub(r"\s+", " ", str(raw.get(field) or "")) for field in ("rules_primary", "rules_secondary")
-    ]))[:_MAX_RULE_CHARS]
+    ]))
 
     return {
         "ticker": ticker,
@@ -404,8 +402,6 @@ def _score_markets(question: str, markets: list[dict]) -> list[float]:
     numbered_lines = []
     for i, market in enumerate(markets, start=1):
         rules = market.get("rules", "")
-        if len(rules) > _MAX_RULE_CHARS_FOR_SCORING:
-            rules = rules[:_MAX_RULE_CHARS_FOR_SCORING].rstrip() + "..."
         pieces = [market["title"]]
         if market.get("subtitle"):
             pieces.append(f"subtitle: {market['subtitle']}")

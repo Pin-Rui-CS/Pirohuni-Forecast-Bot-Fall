@@ -34,7 +34,6 @@ _STYLED = re.compile(r"/xsl[^/]+/")
 # A filing's data table runs to tens of kB; a 10-K's complete submission to
 # tens of MB. Past this the file is left to the generic rungs.
 MAX_BYTES = 3_000_000
-MAX_CONTENT_CHARS = 300_000
 
 
 def user_agent() -> str:
@@ -90,9 +89,7 @@ class SecEdgarAdapter(UrlAdapter):
         if not text:
             raise ValueError("EDGAR data file is empty or over the size limit")
         target = data_file_url(url)
-        note = "" if len(text) <= MAX_CONTENT_CHARS else (
-            f"\n\n[cut at {MAX_CONTENT_CHARS:,} of {len(text):,} characters]")
         content = (f"SEC EDGAR data file, as filed (tags kept so each number stays with its field).\n"
-                   f"Source: {target}\n\n{text[:MAX_CONTENT_CHARS]}{note}")
+                   f"Source: {target}\n\n{text}")
         return AdapterResult(url=url, adapter=self.name, content=content,
                              metadata={"source_url": target, "characters": len(text)})

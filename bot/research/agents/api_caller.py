@@ -569,7 +569,7 @@ class ApiCaller:
             return "\n".join(head + [_endpoint_details(found)])
         if under.strip():
             listed = [e for e in spec.endpoints if e.path.startswith(under.strip())]
-            lines = [f"  GET {e.path} -- {e.summary[:90]}" for e in listed[:UNDER_SHOWN]]
+            lines = [f"  GET {e.path} -- {e.summary}" for e in listed[:UNDER_SHOWN]]
             more = f" (first {UNDER_SHOWN} of {len(listed)})" if len(listed) > UNDER_SHOWN else ""
             return "\n".join(head + [f"Endpoints under {under.strip()}{more}:"] + (lines or ["  none"]) +
                              [_DETAILS_HINT.format(api=api)])
@@ -579,7 +579,7 @@ class ApiCaller:
         out = list(head)
         if need.strip():
             out.append(f"Best matches for {need.strip()!r}:")
-            out += [f"  GET {e.path} -- {e.summary[:90]}" for e in rank(spec, need)[:MATCHES_SHOWN]]
+            out += [f"  GET {e.path} -- {e.summary}" for e in rank(spec, need)[:MATCHES_SHOWN]]
             out.append("")
         if len(full) <= FULL_LISTING_CHARS:
             out.append(f"THE WHOLE API -- every GET endpoint ({len(spec.endpoints)}) with every parameter:")
@@ -588,7 +588,7 @@ class ApiCaller:
             out.append(f"THE WHOLE API -- every GET endpoint ({len(spec.endpoints)}); each one's parameters are in "
                        f'{listing_url} ({len(full):,} chars): read it with "text" or search it with "find", '
                        'or ask for one with "endpoint":')
-            out += [f"  GET {e.path} -- {e.summary[:90]}" + (f" [paging: {', '.join(e.paging)}]" if e.paging else "")
+            out += [f"  GET {e.path} -- {e.summary}" + (f" [paging: {', '.join(e.paging)}]" if e.paging else "")
                     for e in spec.endpoints]
         out.append(_DETAILS_HINT.format(api=api))
         return "\n".join(out)
@@ -629,7 +629,7 @@ class ApiCaller:
         except Exception as exc:  # noqa: BLE001
             return Reply(False, display, error=_scrub(f"{type(exc).__name__}: {exc}", key))
         if first.status_code >= 400:
-            return Reply(False, display, error=f"HTTP {first.status_code}: " + _scrub(first.text[:600], key))
+            return Reply(False, display, error=f"HTTP {first.status_code}: " + _scrub(first.text, key))
         try:
             data = first.json()
         except ValueError:
@@ -676,7 +676,7 @@ class ApiCaller:
                     raise ValueError(f"HTTP {response.status_code}")
                 data = response.json()
             except Exception as exc:  # noqa: BLE001
-                return items, pages, how + f" (page {pages + 1} failed: {_scrub(str(exc) or type(exc).__name__, _key_for(known))[:120]})", False
+                return items, pages, how + f" (page {pages + 1} failed: {_scrub(str(exc) or type(exc).__name__, _key_for(known))})", False
             current = nxt
             pages += 1
             items.extend(_main_list(data) or [])
@@ -714,12 +714,12 @@ _DETAILS_HINT = ('One endpoint\'s parameters: {{"action": "api_docs", "api": "{a
 
 
 def _endpoint_details(endpoint: Endpoint, note: bool = True) -> str:
-    lines = [f"GET {endpoint.path} -- {endpoint.summary[:300]}", "parameters:"]
+    lines = [f"GET {endpoint.path} -- {endpoint.summary}", "parameters:"]
     for p in endpoint.params:
-        extra = f" values: {', '.join(map(str, p['values'][:30]))}" if p["values"] else ""
+        extra = f" values: {', '.join(map(str, p['values']))}" if p["values"] else ""
         where = "" if p["in"] == "query" else f" (in the {p['in']})"
         lines.append(f"  {p['name']}{'*' if p['required'] else ''}{where} [{p['type'] or 'any'}]{extra}"
-                     + (f" -- {p['about'][:160]}" if p["about"] else ""))
+                     + (f" -- {p['about']}" if p["about"] else ""))
     if not endpoint.params:
         lines.append("  none")
     if endpoint.paging:

@@ -243,12 +243,13 @@ async def _discover_endpoints(
 # Fetching
 # ---------------------------------------------------------------------------
 async def _fetch(
-    client: httpx.AsyncClient, url: str
+    client: httpx.AsyncClient, url: str, headers: dict[str, str] | None = None
 ) -> tuple[str, str, str] | None:
-    """GET a URL, following meta-refresh/JS redirect stubs. -> (body, ctype, url)."""
+    """GET a URL, following meta-refresh/JS redirect stubs. -> (body, ctype, url).
+    ``headers`` replace the client's own for these requests."""
     current = url
     for _ in range(MAX_REDIRECT_HOPS):
-        fetched = await _fetch_text(client, current, MAX_PAYLOAD_BYTES)
+        fetched = await _fetch_text(client, current, MAX_PAYLOAD_BYTES, headers)
         if fetched is None:
             return None
         body, content_type = fetched
@@ -268,7 +269,7 @@ async def _fetch(
 
 
 async def _fetch_text(
-    client: httpx.AsyncClient, url: str, max_bytes: int
+    client: httpx.AsyncClient, url: str, max_bytes: int, headers: dict[str, str] | None = None
 ) -> tuple[str, str] | None:
     """Stream a URL, abandoning it once it exceeds ``max_bytes``.
 
@@ -276,7 +277,7 @@ async def _fetch_text(
     ranked candidate on s3.jazco.io turned out to be a 165 MB graph export.
     """
     try:
-        async with client.stream("GET", url) as response:
+        async with client.stream("GET", url, headers=headers) as response:
             content_type = response.headers.get("content-type", "").split(";")[0].strip()
             if response.status_code >= 400:
                 return None

@@ -21,7 +21,7 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from bot.research.agents import chart_reader
+from bot.research.agents import image_reader
 from bot.research.agents.api_caller import KNOWN_APIS, ApiCaller, known_api_for
 from bot.research.agents.api_caller import host_of as api_host
 from bot.research.resolution import series_discovery
@@ -32,7 +32,9 @@ from bot.trace import source_ledger, sources
 logger = logging.getLogger(__name__)
 
 MAX_URLS_PER_FETCH = 40
-# One tool result stays inside the smallest context in the SoCLaaS chain.
+# One tool reply shows at most this much in a turn; a longer one is kept whole
+# and its rest read with "text" (PageReader.whole). Until 2026-12-17 the rest
+# was cut off.
 MAX_RESULT_CHARS = 60_000
 # One "text" action returns at most this much of a page's or document's visible
 # text; a longer one is read in further calls with "from".
@@ -52,10 +54,16 @@ DATA_SUFFIXES = (".csv", ".tsv", ".txt", ".json")
 # instead of guessing them (2026-10-24: 5 of 8 turns went on guessed 404s).
 MAX_LINKS_PER_PAGE = 40
 MAX_FIND_HITS = 15
-# Chart reads per agent run: each is three model reads of a minute or more.
-MAX_CHART_READS = 4
 FIND_CONTEXT = 200
 _HREF = re.compile(r'href="([^"#]+)', re.IGNORECASE)
+# Images a page shows: <img> tags (src, else a lazy-load data-src), markdown
+# images in a Fetcher page's text, and <figure> captions.
+_IMG_TAG = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+_ATTR = re.compile(r'([\w:-]+)\s*=\s*("([^"]*)"|'"'"'([^'"'"']*)'"'"')')
+_MD_IMAGE = re.compile(r"!\[([^\]]*)\]\(\s*<?([^)\s>]+)>?")
+_FIGURE = re.compile(r"<figure\b.*?</figure>", re.IGNORECASE | re.DOTALL)
+_FIGCAPTION = re.compile(r"<figcaption\b[^>]*>(.*?)</figcaption>", re.IGNORECASE | re.DOTALL)
+_TAGS = re.compile(r"<[^>]+>")
 _ABS_URL = re.compile(r"https?://[^\s\"'<>\\)]+")
 _ASSET = re.compile(r"(/_next/|/static/|\.(?:js|css|png|jpe?g|svg|gif|ico|woff2?|map|webp)(?:\?|$))",
                     re.IGNORECASE)
@@ -63,6 +71,20 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 )
+# Statuses by which a site says an address does not exist. Such an address is
+# not sent on to the Fetcher: on Q47206 (2026-12-16) two guessed Metaculus API
+# addresses answered 404, Firecrawl (paid) then scraped the site's "Not Found"
+# page, the agent was told "only a thin copy came back" and tried the address
+# again with other parameters; the question's Firecrawl credits ran out.
+GONE_STATUSES = (404, 410)
+# A second ask before an address is called missing: the full headers a browser
+# sends, for the few sites that answer 404 to anything else.
+BROWSER_HEADERS = {
+    "User-Agent": USER_AGENT,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Upgrade-Insecure-Requests": "1",
+}
 
 # Sites a page's code may name that never hold the page's data: analytics,
 # ads, social embeds, fonts, script CDNs, schema namespaces.
@@ -96,10 +118,11 @@ FLATTENED_WARNING = (
 
 PLAIN_DOWNLOAD = "plain download"
 API_REQUEST = "api"
+TOOL_REPLY = "tool reply"
 
 
 def actions_guide(max_pages: int, where: str = "on any site") -> str:
-    """The prompt text describing fetch, text, find, rows, chart, api_docs and api, for every agent
+    """The prompt text describing fetch, text, find, rows, image, api_docs and api, for every agent
     that reads pages through a PageReader. Kept here, beside the code it
     describes, so all agents are told the same thing and a change to a tool
     changes what they are told.
@@ -117,7 +140,8 @@ def actions_guide(max_pages: int, where: str = "on any site") -> str:
       text length; ONLY THE FIRST {PREVIEW_CHARS} characters of its text ({PREVIEW_CHARS_WITH_COLUMNS} with "columns") -- the rest is
       there, read it with "text"; a summary of every data table found in it (rows, columns, first
       and last rows), named P<page>.T<n>, with rows dated after today marked FUTURE; and the
-      same-site links it contains that you have not been shown yet. A table may be an HTML table,
+      same-site links it contains that you have not been shown yet, and its images (address, alt
+      text, caption) for the "image" action. A table may be an HTML table,
       a data file (CSV, TSV, JSON, XML) or columns of plain text. A document (PDF, Word, Excel,
       PowerPoint) comes back as text. With "columns", only tables having ALL those columns are
       shown -- use it when fetching many similar pages.
@@ -129,16 +153,22 @@ def actions_guide(max_pages: int, where: str = "on any site") -> str:
       Every place a word occurs in a page's raw source (a document's text), with {FIND_CONTEXT}
       characters either side. Use it on long pages and scripts instead of paging through them.
   {{"action": "rows", "table": "P1.T2", "contains": "optional word"}}
-      Every row of one page table (of a very long one, its most recent rows). With "contains",
+      Every row of one page table (a very long one in parts, a dated one newest first). With "contains",
       only the rows holding that word (any case) and how many there are; zero matching rows in a
       complete list is itself a finding.
-  {{"action": "chart", "url": "...", "page": 16, "values": ["50% line on 21 Dec 2026", "..."]}}
-      Reads named values off a chart or other picture: one page of a PDF ("page" as in the
-      document's "[Picture on page N ...]" line) or an image file. A model reads it {chart_reader.READS} times and a
-      value is given only when the reads agree; even then it is APPROXIMATE, usually within 1% of the
-      axis range, now and then several % off. Name each value exactly: which line, bar or series,
-      at which date or category. Use it only for a number that is in a picture and in no text or
-      table. At most {MAX_CHART_READS} charts in total; each takes a minute or more.
+  {{"action": "image", "url": "...", "page": 16, "read": "values", "values": ["50% line on 21 Dec 2026", "..."]}}
+      Reads a picture: an image a fetched page lists, any image file, or one page of a PDF ("page"
+      as in the document's "[Picture on page N ...]" line). "read" is one of:
+        "values": the named numbers in "values", off a chart's axis or as printed (a bar's label,
+          a pie share). Name each exactly: which line, bar or series, at which date or category.
+          A model reads it {image_reader.READS} times and a value is given only when the reads agree; even
+          then it is APPROXIMATE, usually within 1% of the axis range, now and then several % off.
+        "text": the words, numbers and tables in the picture, written out; a line is given only
+          when at least two of {image_reader.READS} reads hold it.
+        "describe": what the picture shows, in a few sentences, from one unchecked read.
+      Without "read": "values" when "values" is given, else "text". A number that is also in a
+      page's text or table is read from there: a picture is read by a model and can be misread.
+      Each read takes a minute or more.
   {{"action": "api_docs", "api": "metaculus.com", "need": "what you want, in words"}}
       A site's WHOLE API: where its machine-readable spec comes from and how current it is, the
       endpoints that best match "need", and every endpoint with its parameters and allowed values
@@ -182,6 +212,7 @@ def read_by(engine: str) -> str:
                         "its capture date is in the text)",
         source_ledger.ENGINE_CACHE: "this run's cache (fetched earlier in the run by another step)",
         API_REQUEST: "the site's API (a GET request, with the bot's key where it holds one)",
+        TOOL_REPLY: "an earlier tool reply, kept whole",
     }
     if engine in ("adapter-raw:api", "adapter:api"):
         label = names[API_REQUEST]
@@ -192,6 +223,16 @@ def read_by(engine: str) -> str:
     else:
         label = names.get(engine) or engine or "the fetcher"
     return label + ("; only a thin copy came back, every method tried returned little text" if thin else "")
+
+
+async def _status_of(client: httpx.AsyncClient, url: str,
+                     headers: dict[str, str] | None = None) -> int | None:
+    """The HTTP status a GET of ``url`` gets (only the headers are read), or None."""
+    try:
+        async with client.stream("GET", url, headers=headers) as response:
+            return response.status_code
+    except Exception:  # noqa: BLE001 - no status known: the address is not called missing
+        return None
 
 
 def host_of(url: str) -> str:
@@ -242,8 +283,55 @@ def page_links(page_url: str, page: str, hosts: set[str]) -> list[str]:
     return list(dict.fromkeys(links))
 
 
+def page_images(page_url: str, page: str) -> list[tuple[str, str, str]]:
+    """(address, alt text, caption) of every image a page shows, in page order.
+
+    The visible text drops images, so an agent never learnt that a page held
+    a chart unless it read the raw source (2026-12-17). ``page`` is raw HTML
+    or a Fetcher page's markdown text; inline images (data: addresses) and
+    images drawn by the page's code (<svg>, <canvas>) have no address and are
+    not listed."""
+    captions: dict[str, str] = {}
+    for figure in _FIGURE.findall(page):
+        caption = _FIGCAPTION.search(figure)
+        text = " ".join(_TAGS.sub(" ", caption.group(1)).split()) if caption else ""
+        for tag in _IMG_TAG.findall(figure):
+            src = _img_src(tag)
+            if src and text:
+                captions[urljoin(page_url, src)] = text
+    images = []
+    for tag in _IMG_TAG.findall(page):
+        src = _img_src(tag)
+        if src:
+            url = urljoin(page_url, src)
+            images.append((url, _attrs(tag).get("alt", ""), captions.get(url, "")))
+    for alt, src in _MD_IMAGE.findall(page):
+        images.append((urljoin(page_url, src), alt, ""))
+    out, seen = [], set()
+    for url, alt, caption in images:
+        if url.startswith("http") and url not in seen:
+            seen.add(url)
+            out.append((url, " ".join(alt.split()), caption))
+    return out
+
+
+def _attrs(tag: str) -> dict[str, str]:
+    return {m.group(1).lower(): (m.group(3) if m.group(3) is not None else m.group(4) or "")
+            for m in _ATTR.finditer(tag)}
+
+
+def _img_src(tag: str) -> str:
+    attrs = _attrs(tag)
+    for name in ("src", "data-src", "data-lazy-src", "data-original"):
+        value = (attrs.get(name) or "").strip()
+        if value and not value.startswith("data:"):
+            return value
+    srcset = (attrs.get("srcset") or attrs.get("data-srcset") or "").strip()
+    return srcset.split(",")[0].split()[0] if srcset else ""
+
+
 class PageReader:
-    """The fetch / text / source / find / rows / chart / api_docs / api tools of one agent run.
+    """The fetch / text / source / find / rows / image / api_docs / api tools of one agent run.
 
     ``hosts``: the sites that may be fetched, or None for any site. With a set,
     the sites those pages' own code calls are added as they are seen -- one
@@ -283,12 +371,46 @@ class PageReader:
         self.api_caller = ApiCaller()
         # Sites whose API the model has been told about (once per site).
         self.api_hinted: set[str] = set()
-        # Downloaded files for the "chart" action: url -> (bytes, content type).
+        # Downloaded files for the "image" action: url -> (bytes, content type).
         self.files: dict[str, tuple[bytes, str]] = {}
-        self.chart_reads = 0
+        # Images the fetched pages list: the "image" action may read them on
+        # any site (an image is often served from a CDN, not the page's site).
+        self.images_shown: set[str] = set()
+        self.image_reads = 0
+        # Addresses the site says do not exist: url -> HTTP status (404 / 410).
+        self.missing: dict[str, int] = {}
+        # Tool replies too long for one turn, kept whole as "reply:N" (see whole).
+        self.long_replies = 0
 
     def allowed(self, url: str) -> bool:
         return url.startswith("http") and (self.hosts is None or host_of(url) in self.hosts)
+
+    def whole(self, result: str) -> str:
+        """A tool reply, whole when it fits in one turn; else its first
+        MAX_RESULT_CHARS, the whole reply kept under a "reply:N" address and the
+        way to read the rest with "text". Nothing is cut off."""
+        if len(result) <= MAX_RESULT_CHARS:
+            return result
+        self.long_replies += 1
+        key = f"reply:{self.long_replies}"
+        self.texts[key] = result
+        self.method[key] = TOOL_REPLY
+        return (result[:MAX_RESULT_CHARS]
+                + f"\n\n[this reply continues: {len(result) - MAX_RESULT_CHARS:,} more chars of "
+                  f"{len(result):,}; read the rest with {{\"action\": \"text\", \"url\": \"{key}\", "
+                  f"\"from\": {MAX_RESULT_CHARS}}}]")
+
+    def _images_line(self, url: str, page: str) -> str:
+        """A line listing the page's images not listed before, for the "image" action."""
+        new = [(u, alt, cap) for u, alt, cap in page_images(url, page) if u not in self.images_shown]
+        if not new:
+            return ""
+        self.images_shown.update(u for u, _, _ in new)
+        parts = []
+        for u, alt, cap in new:
+            notes = "; ".join(x for x in (f'alt "{alt}"' if alt else "", f'caption "{cap}"' if cap else "") if x)
+            parts.append(f"{u}" + (f" ({notes})" if notes else ""))
+        return f"\nimages ({len(new)} new; read one with \"image\"): " + " | ".join(parts)
 
     async def _plain(self, client: httpx.AsyncClient, url: str):
         """(fetched, error) from the plain download: raw HTML, redirect stubs
@@ -327,6 +449,13 @@ class PageReader:
         if fetched is not None:
             self.method[url] = PLAIN_DOWNLOAD
             return fetched, ""
+        status, fetched = await self._gone(client, url, download=True)
+        if fetched is not None:
+            self.method[url] = PLAIN_DOWNLOAD
+            return fetched, ""
+        if status is not None:
+            self.missing[url] = status
+            return None, f"HTTP {status}"
         adapter = None
         try:
             from bot.scrapers.adapters import find_adapter
@@ -342,6 +471,47 @@ class PageReader:
             self.method[url] = f"adapter-raw:{getattr(adapter, 'name', 'site')}"
             return (raw, getattr(adapter, "raw_content_type", "text/html"), url), ""
         return None, error
+
+    async def _gone(self, client: httpx.AsyncClient, url: str, *,
+                    download: bool) -> tuple[int | None, tuple[str, str, str] | None]:
+        """(404 or 410 when the site says ``url`` does not exist, else None; the
+        page when asking with a browser's full headers got it after all)."""
+        status = await _status_of(client, url)
+        if status not in GONE_STATUSES:
+            return None, None
+        if download:
+            with sources.recorded_elsewhere():
+                fetched = await series_discovery._fetch(client, url, BROWSER_HEADERS)
+            if fetched is not None:
+                return None, fetched
+        status = await _status_of(client, url, BROWSER_HEADERS)
+        return (status if status in GONE_STATUSES else None), None
+
+    async def _missing_page(self, url: str, prefix: str) -> tuple[str, str]:
+        """(the agent's entry for an address the site says does not exist,
+        the archived text when the Wayback Machine holds a copy). Free: the
+        paid Fetcher rungs would only scrape the site's error page."""
+        from bot.scrapers.adapters import Wayback as wayback_module
+        from bot.scrapers.fetch import ENGINE_WAYBACK
+
+        status = self.missing[url]
+        try:
+            archived = await wayback_module.snapshot_fallback_text(url)
+        except Exception as exc:  # noqa: BLE001 - the archive is a free extra try
+            logger.info("[page-tools] Wayback copy of missing %s failed: %s: %s", url, type(exc).__name__, exc)
+            archived = ""
+        source_ledger.record_url_event(url, source_ledger.ROLE_SCRAPED,
+                                       engine=ENGINE_WAYBACK if archived else self.engine,
+                                       ok=bool(archived), chars=len(archived), error=f"HTTP {status}")
+        notice = (f"HTTP {status} from the site, also when asked as a browser: this address does not exist "
+                  "there. Do not try it again with other parameters or spellings; take addresses from a "
+                  "page that links to them, from the site's code, or from its API (\"api_docs\").")
+        if not archived:
+            return f"## {prefix} {url}\n{notice} The Wayback Machine has no copy either.", ""
+        self.method[url] = ENGINE_WAYBACK
+        return (f"## {prefix} {url} (Wayback copy, {len(archived):,} chars of text; \"text\" action for all "
+                f"of it)\n{notice} An archived copy exists: what it says may no longer hold.\n"
+                f"read by: {read_by(ENGINE_WAYBACK)}\ntext: {archived[:PREVIEW_CHARS]}"), archived
 
     async def _fetcher_text(self, url: str, free_only: bool = False) -> tuple[str, str]:
         """(text, error) for a document or a page the plain download could not
@@ -390,6 +560,16 @@ class PageReader:
                 # A document behind an address with no file extension.
                 document = (fetched is not None and bool(fetched[1]) and not fetched[1].startswith(_TEXT_TYPES)
                             and not urlsplit(url).path.lower().endswith(DATA_SUFFIXES))
+            elif url not in self.texts:
+                status, _ = await self._gone(client, url, download=False)
+                if status is not None:
+                    self.missing[url] = status
+            if url in self.missing:
+                entry, archived = await self._missing_page(url, prefix)
+                if archived:
+                    self.texts[url] = archived
+                out.append(entry)
+                continue
             if document or fetched is None:
                 # A document, or a page the plain download could not get (on
                 # Q46722 pnc.com refused every plain request): the Fetcher.
@@ -418,7 +598,8 @@ class PageReader:
                     warning = "\n" + FLATTENED_WARNING
                 out.append(f"## {prefix} {url} ({kind}, {len(text):,} chars of text; "
                            f"\"text\" action for all of it)\nread by: {read_by(self.method[url])}"
-                           f"{warning}\ntext: {text[:PREVIEW_CHARS]}" + self._api_hint(url))
+                           f"{warning}\ntext: {text[:PREVIEW_CHARS]}" + self._images_line(url, text)
+                           + self._api_hint(url))
                 continue
             page = fetched[0]
             source_ledger.record_url_event(url, source_ledger.ROLE_SCRAPED, engine=self.engine,
@@ -459,6 +640,9 @@ class PageReader:
                 more = f", first {MAX_LINKS_PER_PAGE}" if len(links) > MAX_LINKS_PER_PAGE else ""
                 lines.append(f"links ({len(links)} new same-site{more}): "
                              + " ".join(links[:MAX_LINKS_PER_PAGE]))
+            images = self._images_line(url, page).strip()
+            if images:
+                lines.append(images)
             if self.site_hosts is not None and host_of(url) in self.site_hosts:
                 external, settings, templates = code_pointers(page, self.site_hosts)
                 new_hosts = sorted({host_of(u) for u in external} - self.hosts)
@@ -476,11 +660,7 @@ class PageReader:
                 lines.append(hint.strip())
             self.shown.setdefault(url, []).append("\n".join(lines))
             out.append("\n".join(lines))
-        result = "\n\n".join(out)
-        if len(result) > MAX_RESULT_CHARS:
-            result = (result[:MAX_RESULT_CHARS]
-                      + f"\n\n[cut at {MAX_RESULT_CHARS:,} chars -- fetch fewer pages or pass \"columns\"]")
-        return result
+        return self.whole("\n\n".join(out))
 
     async def read_quietly(self, client: httpx.AsyncClient, urls: list[str],
                            parallel: int = 4) -> dict[str, str]:
@@ -557,7 +737,7 @@ class PageReader:
             f"{body[start:end]}{tail}")
         if url in self.flattened:
             result = f"{FLATTENED_WARNING}\n\n{result}"
-        return result[:MAX_RESULT_CHARS]
+        return self.whole(result)
 
     async def find(self, client: httpx.AsyncClient, url: str, word: str, today: date) -> str:
         """Every place a word occurs in a page's raw source (or a document's
@@ -583,47 +763,77 @@ class PageReader:
         result = (f"{prelude}\n\n" if prelude else "") + head + "\n" + "\n".join(hits)
         if url in self.flattened:
             result = f"{FLATTENED_WARNING}\n\n{result}"
-        return result[:MAX_RESULT_CHARS]
+        return self.whole(result)
 
-    async def chart(self, client: httpx.AsyncClient, url: str, page: int | None, names: list[str]) -> str:
-        """Values read off one PDF page or image file by chart_reader.
+    async def image(self, client: httpx.AsyncClient, url: str, page: int | None, names: list[str],
+                    mode: str = "") -> str:
+        """One picture read by image_reader: named values, its text, or a description.
 
         The result joins what the agent was shown of the page, so a row quoting
-        a reading passes the quote check; every reading in it says "approx."."""
+        a reading passes the quote check; every value in it says "approx."."""
         names = [str(n).strip() for n in names or [] if str(n).strip()]
-        if not names:
+        mode = (mode or "").strip().lower() or ("values" if names else "text")
+        if mode not in image_reader.MODES:
+            return f'"read" is one of: {", ".join(image_reader.MODES)}'
+        if mode == "values" and not names:
             return ('give "values": the values to read, each named exactly '
                     '(which line, bar or series; at which date or category)')
-        if not self.allowed(url):
-            return f"## chart: {url}\nrefused: only {', '.join(sorted(self.hosts or []))} may be fetched"
-        if self.chart_reads >= MAX_CHART_READS:
-            return f"## chart: {url}\nrefused: the {MAX_CHART_READS}-chart budget is spent"
-        image, media_type, error = await self._chart_image(client, url, page)
+        if not (self.allowed(url) or url in self.images_shown):
+            return (f"## image: {url}\nrefused: only images the fetched pages list, or files on "
+                    f"{', '.join(sorted(self.hosts or []))}, may be read")
+        picture, media_type, error = await self._image_file(client, url, page)
         if error:
-            return f"## chart: {url}\n{error}"
-        self.chart_reads += 1
-        readings = await chart_reader.read_chart(image, media_type, names[:chart_reader.MAX_VALUES])
+            return f"## image: {url}\n{error}"
+        self.image_reads += 1
+        used: list[str] = []
         where = f"page {page} of " if page else ""
-        result = (f"## chart: {where}{url} -- read from the image by a model, {chart_reader.READS} times; "
-                  f"values are APPROXIMATE\n" + "\n".join(r.line() for r in readings))
-        if len(names) > chart_reader.MAX_VALUES:
-            result += f"\n(only the first {chart_reader.MAX_VALUES} values were read)"
+        if mode == "values":
+            readings = await image_reader.read_values(picture, media_type, names, used)
+            body = (f"read by a model, {image_reader.READS} times per value; values are APPROXIMATE\n"
+                    + "\n".join(r.line() for r in readings))
+        elif mode == "text":
+            lines, single, answered = await image_reader.read_text(picture, media_type, used)
+            if answered < 2:
+                body = f"text: no reading -- only {answered} of {image_reader.READS} reads returned an answer"
+            else:
+                body = (f"text written out by a model, {image_reader.READS} times; only the lines at least two "
+                        f"reads hold are given ({len(lines)} lines; {single} lines only one read gave were "
+                        "left out)\n" + ("\n".join(lines) if lines else "(no line was held by two reads)"))
+        else:
+            text = await image_reader.describe(picture, media_type, used)
+            body = ("description by a model, one read, NOT CHECKED -- read numbers with \"values\" and words "
+                    f"with \"text\"\n{text}" if text else "description: no reading -- the read failed")
+        models = ", ".join(f"{m} x{used.count(m)}" for m in dict.fromkeys(used)) or "none answered"
+        result = f"## image: {where}{url} ({mode}; models: {models})\n{body}"
         self.shown.setdefault(url, []).append(result)
-        sources.record("agent_chart", url, result,
-                       meta={"agent": self.engine, "page": page, "model": chart_reader.MODEL})
+        sources.record("agent_image", url, result,
+                       meta={"agent": self.engine, "page": page, "mode": mode, "models": used})
         return result
 
-    async def _chart_image(self, client: httpx.AsyncClient, url: str,
-                           page: int | None) -> tuple[bytes, str, str]:
-        """(image, media type, error) for one PDF page or image file."""
-        import asyncio
-
+    async def _download(self, client: httpx.AsyncClient, url: str) -> tuple[bytes, str, str]:
+        """(bytes, content type, error) of one file: with the bot's key on a
+        known API's address, else a plain download; a Wayback copy when that fails."""
+        from bot.research.agents.api_caller import api_request_for
         from bot.scrapers.adapters.Pdf import MAX_PDF_BYTES
 
-        if url not in self.files:
+        errors = []
+        known = api_request_for(url)
+        if known is not None:
+            try:
+                response = await self.api_caller._get(client, url, key_api=known, max_bytes=MAX_PDF_BYTES)
+                if response.status_code < 400:
+                    return (response.content,
+                            (response.headers.get("content-type") or "").split(";")[0].strip().lower(), "")
+                errors.append(f"with the {known.name} key: HTTP {response.status_code}")
+            except httpx.HTTPError as exc:
+                errors.append(f"with the {known.name} key: {type(exc).__name__}: {exc}")
+        wayback = f"https://web.archive.org/web/{date.today():%Y%m%d}id_/{url}"
+        for address, how in ((url, "plain download"), (wayback, "Wayback copy")):
+            if known is not None and how == "plain download":
+                continue
             try:
                 with sources.recorded_elsewhere():
-                    async with client.stream("GET", url) as response:
+                    async with client.stream("GET", address) as response:
                         response.raise_for_status()
                         chunks, size = [], 0
                         async for chunk in response.aiter_bytes():
@@ -631,24 +841,41 @@ class PageReader:
                             size += len(chunk)
                             if size > MAX_PDF_BYTES:
                                 return b"", "", f"the file is over {MAX_PDF_BYTES:,} bytes"
-                        body = b"".join(chunks)
                         kind = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
+                        return b"".join(chunks), kind, ""
             except httpx.HTTPError as exc:
-                return b"", "", f"could not download the file: {type(exc).__name__}: {exc}"
+                errors.append(f"{how}: {type(exc).__name__}: {exc}")
+        return b"", "", "could not download the file: " + "; ".join(errors)
+
+    async def _image_file(self, client: httpx.AsyncClient, url: str,
+                          page: int | None) -> tuple[bytes, str, str]:
+        """(image, media type, error) for one image file or PDF page, as the model takes it."""
+        import asyncio
+
+        if url not in self.files:
+            body, kind, error = await self._download(client, url)
+            if error:
+                return b"", "", error
             self.files[url] = (body, kind)
         body, kind = self.files[url]
         if body.startswith(b"%PDF"):
             if not page:
                 return b"", "", 'a PDF needs "page": the number in its "[Picture on page N ...]" line'
             try:
-                png = await asyncio.to_thread(chart_reader.render_pdf_page, body, int(page))
+                png = await asyncio.to_thread(image_reader.render_pdf_page, body, int(page))
             except Exception as exc:  # noqa: BLE001 - a bad page is the agent's to fix
                 return b"", "", f"could not draw the page: {exc}"
             return png, "image/png", ""
-        if kind in chart_reader.IMAGE_TYPES:
+        kind = image_reader.sniff(body, kind)
+        if kind in image_reader.IMAGE_TYPES:
             return body, kind, ""
-        return b"", "", (f"not a PDF or an image ({kind or 'no content type'}); a chart on a web page is "
-                         "read from its image file's address")
+        if kind.startswith("image/"):
+            try:
+                return await asyncio.to_thread(image_reader.to_png, body, kind), "image/png", ""
+            except Exception as exc:  # noqa: BLE001 - a format the drawing library cannot open
+                return b"", "", f"could not draw the {kind} image: {type(exc).__name__}: {exc}"
+        return b"", "", (f"not a PDF or an image ({kind or 'no content type'}); a picture on a web page is "
+                         "read from its image address, which a fetch of the page lists under \"images\"")
 
     def _api_hint(self, url: str) -> str:
         """One line, the first time a page of a site with a known API is read:
@@ -681,7 +908,7 @@ class PageReader:
             url, full = self.api_caller.last_listing
             self.texts[url] = full
             self.method.setdefault(url, API_REQUEST)
-        return shown[:MAX_RESULT_CHARS]
+        return self.whole(shown)
 
     async def api(self, client: httpx.AsyncClient, url: str, params: dict | None, all_pages: bool,
                   allow_unlisted: bool, today: date) -> str:
@@ -695,7 +922,7 @@ class PageReader:
         reply = await self.api_caller.call(client, url, params if isinstance(params, dict) else {},
                                            all_pages=bool(all_pages), allow_unlisted=bool(allow_unlisted))
         if not reply.ok:
-            return f"## api: {reply.display_url}\n{reply.error}"[:MAX_RESULT_CHARS]
+            return self.whole(f"## api: {reply.display_url}\n{reply.error}")
         display = reply.display_url
         # The count and paging are part of the stored text, so a quote can
         # hold them: "121 items" is the answer when a list is counted.
@@ -726,7 +953,7 @@ class PageReader:
             lines.append(t.summary(today) if first == t.id else f"[{t.id}] {len(t.rows)} rows; same table as {first}")
         result = "\n".join(lines)
         self.shown.setdefault(display, []).append(result)
-        return result[:MAX_RESULT_CHARS]
+        return self.whole(result)
 
     def read_by(self, url: str) -> str:
         """How a page this run read was fetched, in words (see read_by)."""
@@ -743,10 +970,16 @@ class PageReader:
         table = self.tables.get(table_id)
         if table is None:
             return f"no table {table_id!r}; tables so far: {', '.join(list(self.tables)[:40])}"
-        result = (table.matching_rows(contains, MAX_RESULT_CHARS) if contains.strip()
-                  else table.all_rows(MAX_RESULT_CHARS))
+        if contains.strip():
+            result = table.matching_rows(contains)
+        else:
+            result = table.all_rows()
+            if len(result) > MAX_RESULT_CHARS:
+                # Read in parts, a dated series newest first: the first part of
+                # a daily file read oldest first showed its 1940s, not 2026.
+                result = table.all_rows(newest_first=True)
         self.shown.setdefault(table.url, []).append(result)
-        return result
+        return self.whole(result)
 
     def has_text(self, url: str, quote: str) -> bool:
         """Whether ``quote`` appears on a page this run fetched -- in its text,

@@ -11,19 +11,11 @@ from typing import Any
 from bot.llm.client import call_llm
 from bot.llm.cost_manager import HardLimitExceededError
 from bot.research.search import query_settings
-from bot.utils import _truncate_text
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_QUERY_COUNT = 8
 DEFAULT_QUERY_GENERATION_MODEL = "anthropic/claude-sonnet-5"
-# Cap on the joined "AskNews research + evidence plan" context. Raised from
-# 14,000 once AskNews is filtered upstream and the plan is joined FIRST: at 14K
-# the raw AskNews block consumed the entire budget on its own, so the evidence
-# plan — the one input that names the artifact these queries are supposed to
-# find — reached this prompt as zero bytes in both audited runs. Now a safety
-# net for a filter that failed open, not a routine cut.
-DEFAULT_ASKNEWS_CHAR_LIMIT = 40_000
 
 
 @dataclass(frozen=True)
@@ -98,7 +90,6 @@ def build_query_generation_prompt(
     options: list[str] | None = None,
     max_queries: int = DEFAULT_QUERY_COUNT,
     today: str | None = None,
-    asknews_char_limit: int = DEFAULT_ASKNEWS_CHAR_LIMIT,
 ) -> str:
     if max_queries < 1:
         raise ValueError("max_queries must be at least 1")
@@ -111,10 +102,7 @@ def build_query_generation_prompt(
         resolution_criteria=_clean_prompt_field(resolution_criteria) or "Not provided.",
         background=_clean_prompt_field(background) or "Not provided.",
         fine_print=_clean_prompt_field(fine_print) or "Not provided.",
-        asknews_research=_truncate_text(
-            _clean_prompt_field(asknews_research) or "Not provided.",
-            asknews_char_limit,
-        ),
+        asknews_research=_clean_prompt_field(asknews_research) or "Not provided.",
         max_queries=max_queries,
         search_settings=query_settings.guide(_as_date(today)),
     )

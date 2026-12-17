@@ -16,7 +16,6 @@ from bot.llm.cost_manager import (
     MonetaryCostManager,
 )
 from bot.brief.facts import DROPPED_SILENTLY, brief_state, claims, split_excluded, text_values
-from bot.utils import _truncate_text
 from bot.trace import research_trace
 
 logger = logging.getLogger(__name__)
@@ -24,9 +23,6 @@ logger = logging.getLogger(__name__)
 ProviderResult = tuple[str, str]
 
 _DEFAULT_MODEL = "anthropic/claude-opus-5.5"
-# Market provider sections only (already line-filtered; small). Research
-# sections are NOT hard-truncated any more — see _fit_sections_to_budget.
-_MAX_PROVIDER_CHARS = 24_000
 # Total budget for all sections handed to the compiler LLM. When the combined
 # research exceeds it, oversized sections are COMPRESSED WITH A READER (a
 # cheaper LLM pass that must preserve every distinct claim), never cut with
@@ -61,7 +57,6 @@ _PRECOMPRESS_MODEL = "anthropic/claude-sonnet-5"
 _MAX_PRECOMPRESS_CALLS = 3
 _PRECOMPRESS_CHUNK_CHARS = 90_000
 _PRECOMPRESS_MIN_TARGET_CHARS = 10_000
-_MAX_ARTICLE_BODY_CHARS = 2_400
 _MAX_KEY_EVIDENCE_ITEMS = 10
 _SIMILAR_ARTICLE_THRESHOLD = 0.82
 
@@ -267,9 +262,7 @@ def _clean_provider_content(provider_name: str, content: str | None) -> str:
     if "kalshi" in lowered_name or "manifold" in lowered_name or "polymarket" in lowered_name:
         return _clean_market_text(text)
 
-    # No [:N] truncation here. Research sections go to the compiler whole;
-    # _fit_sections_to_budget compresses (with an LLM) only when the combined
-    # total exceeds the compiler input budget.
+    # No [:N] truncation here. Research sections go to the compiler whole.
     return text
 
 
@@ -325,7 +318,7 @@ def _clean_market_text(text: str) -> str:
             useful_lines.append(line)
 
     cleaned = "\n".join(useful_lines).strip()
-    return _truncate_text(cleaned or text, _MAX_PROVIDER_CHARS)
+    return cleaned or text
 
 
 def _parse_articles(text: str) -> list[Article]:
@@ -355,7 +348,7 @@ def _format_articles_for_compiler(articles: list[Article]) -> str:
     ]
     for idx, group in enumerate(groups, 1):
         representative = group.representative
-        body = _truncate_text(representative.body, _MAX_ARTICLE_BODY_CHARS)
+        body = representative.body
         lines.extend(
             [
                 "",
@@ -799,7 +792,10 @@ async def _try_llm_compile(
     model = route.model_id
 
     chars_before_fit = {name: len(content or "") for name, content in cleaned_sections}
-    cleaned_sections = await _fit_sections_to_budget(cleaned_sections)
+    # Every section goes to the compiler whole (2026-12-17): it was fitted to
+    # _COMPILER_INPUT_BUDGET_CHARS (compressed by a model, then cut), which no
+    # run of 98 (2026-11-20 to 12-16) reached. _fit_sections_to_budget is kept
+    # for the eval tools that test a budget.
     # Byte-exact record of what the compiler can know. "Dropped by the
     # compiler" vs "never reached the compiler" (the 44619 forensic) becomes
     # a grep against this payload.
@@ -1249,9 +1245,7 @@ def _build_compiler_prompt(
         for provider, content in cleaned_sections
         if "resolution" not in provider.lower()
     ]
-    # Sections arrive already fitted to _COMPILER_INPUT_BUDGET_CHARS by
-    # _fit_sections_to_budget (LLM compression, visible markers) — no [:N]
-    # truncation happens here.
+    # Sections arrive whole -- no [:N] truncation happens here.
     resolution_text = _format_sections(resolution_sections) if resolution_sections else ""
     research_text = _format_sections(other_sections)
 
@@ -1407,7 +1401,7 @@ def _build_heuristic_report(
 
     lines.extend(["", "## Required Evidence Artifact"])
     if evidence_plan_sections:
-        lines.append(_join_compact(evidence_plan_sections, max_chars=5_000))
+        lines.append(_join_compact(evidence_plan_sections))
     else:
         lines.append("- No evidence plan was available.")
 
@@ -1417,27 +1411,27 @@ def _build_heuristic_report(
     lines.extend(["", "## Resolution Source Findings"])
     if resolution_sections:
         lines.append(_join_compact(
-            [_strip_page_chrome(part) for part in resolution_sections], max_chars=12_000))
+            [_strip_page_chrome(part) for part in resolution_sections]))
     else:
         lines.append("- No resolution-source scrape was available or no URL was present in the resolution criteria.")
 
     lines.extend(["", "## Market Signals"])
     if market_sections:
-        lines.append(_join_compact(market_sections, max_chars=8_000))
+        lines.append(_join_compact(market_sections))
     else:
         lines.append("- No usable Polymarket, Kalshi, or Manifold result (none found, or the search failed).")
 
     lines.extend(["", "## News And External Evidence"])
     if news_sections:
         lines.append(_join_compact(
-            [_strip_page_chrome(part) for part in news_sections], max_chars=14_000))
+            [_strip_page_chrome(part) for part in news_sections]))
     else:
         lines.append("- No AskNews articles were available.")
 
     if other_sections:
         lines.extend(["", "## Other Provider Output"])
         for provider, content in other_sections:
-            lines.extend([f"### {provider}", _truncate_text(_strip_page_chrome(content), 4_000)])
+            lines.extend([f"### {provider}", _strip_page_chrome(content)])
 
     lines.extend(
         [
@@ -1533,10 +1527,9 @@ def _extract_keywords(text: str) -> set[str]:
 
 
 def _format_sections(sections: list[ProviderResult]) -> str:
-    # No truncation: callers hand in sections already fitted to the compiler
-    # input budget by _fit_sections_to_budget. This function used to apply the
-    # 24K/60K [:N] cuts that caused the 44619 miss (all YES-leaning evidence
-    # sat past the cut point of one 116K-char section).
+    # No truncation. This function used to apply the 24K/60K [:N] cuts that
+    # caused the 44619 miss (all YES-leaning evidence sat past the cut point of
+    # one 116K-char section).
     return "\n\n---\n\n".join(
         f"## Provider: {provider}\n{content}" for provider, content in sections
     )
@@ -1595,8 +1588,8 @@ def _strip_page_chrome(text: str) -> str:
     return "\n\n".join(result)
 
 
-def _join_compact(parts: list[str], max_chars: int) -> str:
-    return _truncate_text("\n\n".join(part.strip() for part in parts if part.strip()), max_chars)
+def _join_compact(parts: list[str]) -> str:
+    return "\n\n".join(part.strip() for part in parts if part.strip())
 
 
 

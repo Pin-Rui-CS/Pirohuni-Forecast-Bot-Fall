@@ -43,8 +43,9 @@ logger = logging.getLogger(__name__)
 SECTION_NAME = "Public Data APIs"
 LABEL = "apiagent"
 DEFAULT_MAX_STEPS = 10
-# Characters of one api_docs / api result the model sees (the kit's own tools
-# keep their own per-turn budget).
+# Characters of one api_docs / api result the model sees in a turn; a longer
+# one is read in further calls with "from" (the kit's own tools keep their own
+# per-turn budget). Until 2026-12-17 an "api" reply past this was cut off.
 MAX_FULL_API_CHARS = 12_000
 
 # The kit's connector for a site covers a few of its endpoints; the site's
@@ -90,6 +91,8 @@ FULL_API_TOOLS = [
             "params": {"type": "object", "description": "Query parameters, name -> value."},
             "all_pages": {"type": "boolean"},
             "allow_unlisted": {"type": "boolean"},
+            "from": {"type": "integer", "description": "Optional: where to go on reading a long reply "
+                                                        "(the same url and params; the reply is not fetched again)."},
         }, "required": ["url"]}}},
 ]
 FULL_API_TOOL_NAMES = {t["function"]["name"] for t in FULL_API_TOOLS}
@@ -132,17 +135,30 @@ async def _full_api_tool(caller: ApiCaller, client: httpx.AsyncClient, call: dic
             out["next"] = f'call api_docs again with the same "api" and "from": {begin + len(part)} for the rest'
         return out
     params = args.get("params") if isinstance(args.get("params"), dict) else {}
-    reply = await caller.call(client, str(args.get("url") or ""), params,
-                              all_pages=bool(args.get("all_pages")), allow_unlisted=bool(args.get("allow_unlisted")))
-    if not reply.ok:
-        return {"url": reply.display_url, "error": reply.error[:MAX_FULL_API_CHARS]}
-    text = reply.text
-    if len(text) > MAX_FULL_API_CHARS:
-        text = text[:MAX_FULL_API_CHARS] + f" ... (cut; {len(reply.text):,} chars in all)"
+    key = json.dumps([str(args.get("url") or ""), params, bool(args.get("all_pages")),
+                      bool(args.get("allow_unlisted"))], sort_keys=True, default=str)
+    raw_from = str(args.get("from") or "0")
+    begin = int(raw_from) if raw_from.isdigit() else 0
+    # Replies this run read, for reading a long one in parts.
+    replies = caller.__dict__.setdefault("replies", {})
+    if key not in replies or not begin:
+        reply = await caller.call(client, str(args.get("url") or ""), params,
+                                  all_pages=bool(args.get("all_pages")),
+                                  allow_unlisted=bool(args.get("allow_unlisted")))
+        if not reply.ok:
+            return {"url": reply.display_url, "error": reply.error}
+        replies[key] = (reply, dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"))
+    reply, retrieved = replies[key]
+    part = reply.text[begin:begin + MAX_FULL_API_CHARS]
     host = known_api_for(reply.display_url)
-    return {"api": host.name if host else "", "url": reply.display_url, "items": reply.items,
-            "pages": reply.pages, "notes": reply.notes, "reply": text,
-            "retrievedAt": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
+    out = {"api": host.name if host else "", "url": reply.display_url, "items": reply.items,
+           "pages": reply.pages, "notes": reply.notes, "reply": part, "retrievedAt": retrieved}
+    if len(part) < len(reply.text):
+        out["chars"] = f"{begin:,}-{begin + len(part):,} of {len(reply.text):,}"
+        if begin + len(part) < len(reply.text):
+            out["next"] = (f'call api again with the same "url" and "params" and "from": {begin + len(part)} '
+                           "for the rest")
+    return out
 
 
 def build_question_message(*, title: str, resolution_criteria: str, fine_print: str,
@@ -222,14 +238,14 @@ def _log_data_call(call: dict[str, Any], output: dict[str, Any]) -> None:
 def _call_line(call: dict[str, Any], output: dict[str, Any]) -> str | None:
     if call.get("name") == "api":
         if output.get("error"):
-            return f"- API {output.get('url', '?')}: FAILED -- {str(output['error'])[:160]}"
+            return f"- API {output.get('url', '?')}: FAILED -- {output['error']}"
         count = f"{output['items']} items" if output.get("items") is not None else "not a list"
         return f"- API (full): {count}, {output.get('pages', 1)} page(s) -- {output.get('url', '')}"
     if call.get("name") != "call_api":
         return None
     api = output.get("api") or (call.get("args") or {}).get("api", "?")
     if output.get("error"):
-        return f"- {api}: FAILED -- {str(output['error'])[:160]}"
+        return f"- {api}: FAILED -- {output['error']}"
     return (f"- {api} (Tier {output.get('tier', '?')}): {output.get('rowCount', 0)} rows"
             f"{' (truncated)' if output.get('truncated') else ''}, retrieved "
             f"{output.get('retrievedAt', '?')} -- {output.get('url', '')}")
@@ -352,7 +368,7 @@ async def run_apiagent_research(
                     try:
                         outputs[call["id"]] = await _full_api_tool(caller, http_client, call)
                     except Exception as exc:  # noqa: BLE001 - a tool error goes back to the model
-                        outputs[call["id"]] = {"error": f"{type(exc).__name__}: {exc}"[:500]}
+                        outputs[call["id"]] = {"error": f"{type(exc).__name__}: {exc}"}
                 elif call["name"] == "find_apis":
                     _add_full_api_notes(outputs.get(call["id"]) or {})
             for call in calls:
@@ -363,12 +379,12 @@ async def run_apiagent_research(
                 if line:
                     call_lines.append(line)
                 if call["name"] == "call_api":
-                    sources.record("api_agent", output.get("url") or f"{output.get('api', '')} {json.dumps(call.get('args'))[:300]}",
+                    sources.record("api_agent", output.get("url") or f"{output.get('api', '')} {json.dumps(call.get('args'))}",
                                    json.dumps(output, ensure_ascii=False, default=str),
                                    status="failed" if output.get("error") else "ok",
                                    meta={"api": output.get("api"), "args": call.get("args")}, content_type="application/json")
                 if call["name"] == "api":
-                    sources.record("agent_api", output.get("url") or json.dumps(call.get("args"))[:300],
+                    sources.record("agent_api", output.get("url") or json.dumps(call.get("args")),
                                    output.get("reply") or output.get("error") or "",
                                    status="failed" if output.get("error") else "ok",
                                    meta={"agent": LABEL, "items": output.get("items"), "pages": output.get("pages")},

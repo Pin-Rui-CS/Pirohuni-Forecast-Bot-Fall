@@ -487,10 +487,11 @@ def _record(call_id, label, effort, outcome, start, state, error=None, model="")
 
 
 # Labels only the model asked for may serve: no fallback down the chain, and
-# its failure never marks SoCLaaS down for the question. "chart-reader"
-# (bot.research.agents.chart_reader) sends an image; of the chain's models only
-# the one it names was tested on reading charts (2026-12-15).
-ONE_MODEL_LABELS = frozenset({"chart-reader"})
+# its failure never marks SoCLaaS down for the question. "image-reader" and
+# "image-reader-backup" (bot.research.agents.image_reader) send an image: GLM,
+# then DeepSeek, the two of the chain's models that read charts well in the
+# 2026-12-15 test; the reader itself moves from one to the other.
+ONE_MODEL_LABELS = frozenset({"image-reader", "image-reader-backup"})
 
 
 def _chain_routes(route: llm_provider.Route, label: str = "") -> list[llm_provider.Route]:

@@ -33,7 +33,7 @@ class KeyedApiAdapter(UrlAdapter):
 
         status, text, kind = await fetch_api_address(url, timeout=timeout)
         if status >= 400:
-            raise ValueError(f"HTTP {status}: {text[:300]}")
+            raise ValueError(f"HTTP {status}: {text}")
         api = api_request_for(url)
         return AdapterResult(url=url, adapter=self.name, content=text,
                              metadata={"api": api.name if api else "", "status": status, "content_type": kind})

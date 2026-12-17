@@ -190,7 +190,7 @@ async def _run_cli(request: dict, timeout: float) -> dict:
 
     text = stdout.decode("utf-8", "replace").strip()
     if not text:
-        tail = stderr.decode("utf-8", "replace")[-500:] if stderr else ""
+        tail = stderr.decode("utf-8", "replace") if stderr else ""
         return {
             "ok": False,
             "error": f"apiagent-kit returned nothing (exit {proc.returncode}). {tail}".strip(),
@@ -198,7 +198,7 @@ async def _run_cli(request: dict, timeout: float) -> dict:
     try:
         return json.loads(text)
     except json.JSONDecodeError as exc:
-        return {"ok": False, "error": f"apiagent-kit returned non-JSON: {exc}: {text[:300]}"}
+        return {"ok": False, "error": f"apiagent-kit returned non-JSON: {exc}: {text}"}
 
 
 def _to_result(api: str, payload: dict) -> AdapterResult:

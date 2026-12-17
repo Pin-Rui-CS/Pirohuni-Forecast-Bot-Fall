@@ -89,35 +89,11 @@ def extract_urls(text: str) -> list[str]:
 # 2. Heuristic content cleaning
 # ===========================================================================
 
-_MAX_CONTENT_CHARS = 8_000
-# Per-URL budget for resolution-source scrapes. The resolution source is by
-# definition the page the question resolves off, and a head-truncation here
-# silently drops whatever the page keeps at its tail (the 44382 miss: an
-# 18k budget cut a 27-row country table to 6 alphabetical rows, making the
-# counted set unverifiable). The budget therefore matches the summarizer's own
-# input capacity; pages larger than the summarizer input are chunk-summarized
-# in scrape_resolution_sources rather than silently cut.
-_CRAWL4AI_CONTENT_BUDGET = 100_000
-# Reduced per-URL budget for URLs found only in the question BACKGROUND text
-# (not the resolution criteria or fine print). Background links are usually
-# context (Wikipedia primers, news articles), and on 44773 two Wikipedia pages
-# at ~60K chars each consumed two extra 15K-token summary calls.
-#
-# Raised 20K -> 50K on 45087. The old value sat BELOW the length of an ordinary
-# institutional page: WastewaterSCAN's monthly newsletter cleans to 23,386
-# chars and keeps its per-pathogen results at the tail, so a 20K head-cut
-# discarded "no positive detections of WNV in July 2026" (offset 21,998) and
-# the matching Mpox clade Ib line (offset 20,558) — the entire reference class
-# for the question — while the summarizer they were trimmed for used 46,123 of
-# its 100,000-char budget. A background cap must clear the document class that
-# stores its data at the tail (institutional pages and newsletters, 20-40K) and
-# still trim the 60K+ primers that motivated the tier; 50K does both.
-#
-# A fetch-time cut is made blind: this stage does not know what the question
-# needs, cannot see whether another source covers the same fact, and its loss
-# is irreversible for the rest of the run. Never set this below the length of
-# a document class we expect to read.
-_BACKGROUND_CONTENT_CHARS = 50_000
+# Every scraped resolution and background page is kept whole. Until 2026-12-17
+# a page was cut at 8,000 chars (no LLM cleaning), 50,000 (background links) or
+# 100,000 (resolution links), and only 3 summary calls were made, the rest of
+# the pages "NOT summarized". A long page is split into _LLM_MAX_INPUT parts and
+# every part is summarized (_batch_resolution_sources).
 
 # The Wayback history pass reconstructs a resolution page's value history and
 # update cadence from archive captures — built for slowly-updating
@@ -169,7 +145,7 @@ def _inline_md_links(content: str) -> str:
     return _MD_LINK_KEEP.sub(_replace, content)
 
 
-def _clean_content(content: str, max_chars: int = _MAX_CONTENT_CHARS, keep_urls: bool = False) -> str:
+def _clean_content(content: str, keep_urls: bool = False) -> str:
     """Heuristic cleanup of scraped markdown:
 
     1. Strip YAML frontmatter (added by the scraper's save_result helper).
@@ -179,7 +155,6 @@ def _clean_content(content: str, max_chars: int = _MAX_CONTENT_CHARS, keep_urls:
        Images are removed in both modes.
     3. Drop obvious boilerplate lines (cookie notices, bare nav links, etc.).
     4. Collapse runs of blank lines to at most two.
-    5. Truncate to max_chars with a notice.
     """
     content = _FRONTMATTER.sub("", content).strip()
     content = _inline_md_links(content) if keep_urls else _strip_md_links(content)
@@ -188,37 +163,16 @@ def _clean_content(content: str, max_chars: int = _MAX_CONTENT_CHARS, keep_urls:
         line for line in content.splitlines()
         if not any(p.search(line) for p in _BOILERPLATE_PATTERNS)
     ]
-    content = re.sub(r'\n{3,}', '\n\n', "\n".join(lines)).strip()
-
-    if len(content) > max_chars:
-        content = content[:max_chars] + _truncation_notice(len(content), max_chars)
-
-    return content
-
-
-def _truncation_notice(original: int, kept: int) -> str:
-    """State what a cut discarded, not merely that one happened.
-
-    A silent head-cut is indistinguishable downstream from a page that never
-    had the data -- artifact-check then reports "missing" and the forecasters
-    widen for the wrong reason. This is the shared symptom behind the 44382,
-    44512, 44619 and 44875 misses; on 44875 the retrievable payload was 232 KB
-    of date-ascending JSON, so an 8,000-char head-cut would have kept 2023 and
-    dropped every row the question was about.
-    """
-    dropped = max(0, original - kept)
-    return (
-        f"\n\n[TRUNCATED: kept the first {kept:,} of {original:,} chars "
-        f"({dropped / original:.1%} discarded, from the END of the document). "
-        f"Absence of a fact below is NOT evidence the source lacks it.]"
-    )
+    return re.sub(r'\n{3,}', '\n\n', "\n".join(lines)).strip()
 
 
 # ===========================================================================
 # 3. Optional LLM-based summarization
 # ===========================================================================
 
-_LLM_MAX_INPUT = 100_000  # chars sent to the LLM
+# Chars of resolution content per summary call: longer content is split into
+# parts of this size and every part is summarized.
+_LLM_MAX_INPUT = 100_000
 
 
 # The summary's last line says whether the resolution value is in the scraped
@@ -271,7 +225,7 @@ def _build_resolution_summary_prompt(
         f"## Forecast Question\n{question_text}\n\n"
         f"## Resolution Criteria\n{resolution_criteria}\n\n"
         f"{key_terms_section}"
-        f"## Scraped Resolution Source Content ({url})\n{content[:_LLM_MAX_INPUT]}\n\n"
+        f"## Scraped Resolution Source Content ({url})\n{content}\n\n"
         "## Task\n"
         "Write one structured summary of the scraped resolution source content. "
         "Use exactly these five sections:\n\n"
@@ -353,7 +307,7 @@ async def _summarize_snapshot_history(
         "captures of the page.\n\n"
         f"## Forecast Question\n{question_text}\n\n"
         f"## Resolution Criteria\n{resolution_criteria}\n\n"
-        f"## Dated captures of {url} (oldest first)\n{snapshot_blocks[:_LLM_MAX_INPUT]}\n\n"
+        f"## Dated captures of {url} (oldest first)\n{snapshot_blocks}\n\n"
         "## Task\n"
         "Write a compact history with exactly these three sections:\n\n"
         "**1. VALUE TIME SERIES:** For each capture date, the value(s) the "
@@ -527,27 +481,12 @@ class _ResolutionScrapeResult:
     raw_html: str = ""  # for the embedded-data reader; "" when no rung kept any
 
 
-def _truncate_scrape_content(content: str, max_chars: int = _CRAWL4AI_CONTENT_BUDGET) -> str:
-    content = str(content or "").strip()
-    if len(content) <= max_chars:
-        return content
-    if max_chars <= 100:
-        return content[:max_chars].rstrip()
-    kept = max_chars - 200
-    return content[:kept].rstrip() + _truncation_notice(len(content), kept)
-
-
 def _format_combined_resolution_content(sources: list[tuple[str, str]]) -> str:
     return "\n\n---\n\n".join(
         f"## Source: {url}\n\n{content}" for url, content in sources
     )
 
 
-# Hard cap on summary LLM calls per question when the combined resolution
-# content exceeds one summarizer input. Bounds token spend on pathological
-# link-heavy questions; sources are ordered resolution-criteria-first, so the
-# batches that matter most are always summarized.
-_MAX_SUMMARY_CALLS = 3
 
 
 def _batch_resolution_sources(
@@ -613,7 +552,7 @@ async def _scrape_resolution_url(
 
     page = await fetch_page(url, resolution_policy(timeout), query=question_text)
     text = page.banner + page.content if page.ok else ""
-    content = _truncate_scrape_content(text)
+    content = str(text or "").strip()
     source_ledger.record_url_event(
         url,
         source_ledger.ROLE_SCRAPED,
@@ -801,7 +740,6 @@ async def scrape_resolution_sources(
             timeout=timeout, raw_pages={r.url: r.raw_html for r in results if r.raw_html},
         )
 
-        criteria_url_set = set(criteria_urls)
         sections: list[str] = []
         cleaned_sources: list[tuple[str, str]] = []
         for result in results:
@@ -810,18 +748,7 @@ async def scrape_resolution_sources(
                 sections.append(f"## Source: {result.url}\n_Scrape failed: {result.error}_")
                 continue
 
-            # Criteria URLs get the full 44382-safe budget; background-only URLs
-            # get the reduced tier (they are usually context, and every char here
-            # is paid for again in the batched summary calls).
-            if use_llm_cleaning:
-                heuristic_max = (
-                    _LLM_MAX_INPUT
-                    if result.url in criteria_url_set
-                    else _BACKGROUND_CONTENT_CHARS
-                )
-            else:
-                heuristic_max = _MAX_CONTENT_CHARS
-            cleaned = _clean_content(result.content, max_chars=heuristic_max, keep_urls=False)
+            cleaned = _clean_content(result.content, keep_urls=False)
             if not cleaned.strip():
                 sections.append(f"## Source: {result.url}\n_No usable content extracted._")
                 continue
@@ -872,8 +799,6 @@ async def _assemble_resolution_section(
     if use_llm_cleaning and cleaned_sources:
         try:
             batches = _batch_resolution_sources(cleaned_sources)
-            omitted_urls = [url for batch in batches[_MAX_SUMMARY_CALLS:] for url, _ in batch]
-            batches = batches[:_MAX_SUMMARY_CALLS]
             summaries: list[str] = []
             for index, batch in enumerate(batches, start=1):
                 summary = await _llm_summarize(
@@ -891,12 +816,6 @@ async def _assemble_resolution_section(
                     )
                 summaries.append(summary)
             summary_text = "\n\n".join(summaries)
-            if omitted_urls:
-                summary_text += (
-                    "\n\n_Note: content from the following source(s) exceeded the "
-                    "summarization budget and was NOT summarized: "
-                    + ", ".join(omitted_urls) + "_"
-                )
             announce(summary_text)
             source_lines = "\n".join(f"- {url}" for url, _ in cleaned_sources)
             return (

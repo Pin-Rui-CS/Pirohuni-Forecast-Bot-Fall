@@ -19,7 +19,7 @@ from typing import Iterable
 
 from bot.llm.client import call_llm
 from bot.llm.cost_manager import HardLimitExceededError, MonetaryCostManager
-from bot.utils import _truncate_text, tweet_url_date
+from bot.utils import tweet_url_date
 from bot.trace import research_trace
 from bot.trace import source_ledger
 from bot.research.search.search_common import RankedUrl, RankedUrlGroup, _limited_gather
@@ -34,38 +34,11 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_EXTRACT_MODEL = "anthropic/claude-sonnet-5"
 DEFAULT_MAX_SCRAPE_CYCLES = 3
-# Per-scrape retention, applied BEFORE the extract stage reads the page.
-#
-# Was 18_000 — one fifth of the budget of the only stage that consumes it. That
-# is a fetch-time cut made blind: this layer does not know which of the page's
-# facts the question needs, cannot see whether any other source covers them,
-# and its loss is irreversible for the rest of the run (the focused artifact
-# retry can only search again, and searching cannot un-truncate a document).
-# On 45087 it cut the WastewaterSCAN June, May and March newsletters at exactly
-# 18,000 chars — all three mid-H5-influenza, all three before the West Nile
-# Virus and Mpox clade Ib sections that were the question's entire reference
-# class. Head-keep makes that a systematic bias rather than random loss:
-# boilerplate lives at the top of a document and the specific data at the
-# bottom, so the same category of evidence dies every time (the 44619
-# section-ordering lesson, one layer upstream).
-#
-# 40K clears that document class with margin. It is deliberately NOT raised to
-# the full extract budget: the extract stage head-truncates the CONCATENATION
-# of a cycle's scrapes (_build_extract_prompt), not each scrape, so a per-scrape cap equal
-# to the combined cap would let the first page of a cycle consume the whole
-# budget and silently delete every later page. The two constants below must
-# move together, and the invariant is:
-#
-#     _MAX_SCRAPE_CHARS * (typical scrapes per cycle) <= _MAX_EXTRACT_INPUT_CHARS
-#
-# Until the extract stage cuts by relevance (or splits into several calls)
-# instead of by position, that inequality is what keeps the cut off the data.
-_MAX_SCRAPE_CHARS = 40_000
-# Raised 90K -> 180K alongside _MAX_SCRAPE_CHARS so ~4-5 full-size pages in one
-# cycle still fit whole. This is a head-cut of the joined cycle text, so when it
-# does bind it drops the LAST scrapes of the cycle entirely, not a tail from
-# each — the reason it must stay comfortably above the per-scrape cap.
-_MAX_EXTRACT_INPUT_CHARS = 180_000
+# Every scraped page reaches the extract stage whole, and the extract stage
+# reads a cycle's pages whole (2026-12-17). Until then a page was cut at
+# 40,000 chars and the joined cycle at 180,000; head cuts like these lost the
+# 45087 reference class (the newsletters' data sat past the cut). The extract
+# runs on SoCLaaS: 1,048,576-token models, 262,144 for Qwen 3.8.
 # Soft-stop gate for the scrape-cycle loop: measured extract calls ran 6K-25K
 # input tokens in chars/4 units (44773 ledger); rescaled x1.25 to the
 # 3.2-chars/token units introduced 2026-07-19 (same physical budget). A cycle
@@ -92,8 +65,7 @@ class Scrape:
     ok: bool
     content: str = ""
     error: str = ""
-    # Size of the page before the _MAX_SCRAPE_CHARS cut (0 = not measured).
-    # Recorded in the trace so a diagnosis can see what the cap removed.
+    # Size of the page as fetched (0 = not measured), for the trace.
     raw_chars: int = 0
 
 
@@ -507,13 +479,9 @@ async def _scrape_targets(
                     "cycle": cycle_no,
                     "phase": f"{tool} / {phase}",
                     "raw_chars": scrape.raw_chars or len(scrape.content),
-                    "truncated": scrape.content.endswith("[Truncated.]"),
                 },
                 reads=[research_trace.ref_url(scrape.url)],
                 writes=[research_trace.ref_page(scrape.url)] if scrape.ok else [],
-                cuts=[{"kept": len(scrape.content), "of": scrape.raw_chars,
-                       "reason": "scrape cap (40,000 chars)"}]
-                if scrape.ok and scrape.content.endswith("[Truncated.]") else None,
                 kind="fetch",
             )
             return scrape
@@ -521,7 +489,7 @@ async def _scrape_targets(
         page = await fetch_page(item.url, search_policy(), query=query)
         content = page.content
         if page.ok:
-            content = page.banner + _truncate_text(content, _MAX_SCRAPE_CHARS - len(page.banner))
+            content = page.banner + content
         return _finish(
             Scrape(
                 cycle=0,
@@ -580,7 +548,6 @@ def _build_extract_prompt(
     )
     prompt_cycles = cycles[-1:] if previous_report else cycles
     scrape_text = _format_scrapes_for_prompt(prompt_cycles, url_dates)
-    scrape_text = _truncate_text(scrape_text, _MAX_EXTRACT_INPUT_CHARS)
     today = datetime.datetime.now().strftime("%Y-%m-%d")
     if previous_report:
         report_task = (

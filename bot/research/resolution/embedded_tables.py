@@ -54,7 +54,6 @@ JSON_SCRIPT = re.compile(
 ISO_DATE = re.compile(r"^(?:\$D)?(\d{4})-(\d{2})(?:-(\d{2}))?(?!\d)")
 MARKUP = re.compile(r"<(?:!doctype|html|head|body|div|script|p|table)\b", re.I)
 DELIMITERS = ("\t", ",", ";", "|")
-MAX_NOTES_CHARS = 600
 WORD = re.compile(r"[a-z]{4,}")
 # Rendering plumbing, not data: map-style layers and bare shape lists. Kept,
 # but ranked below tables of values. A table that merely HAS a shape column
@@ -62,8 +61,8 @@ WORD = re.compile(r"[a-z]{4,}")
 STYLE_KEYS = {"paint", "layout", "minzoom", "maxzoom", "source-layer"}
 SHAPE_ONLY = {"type", "id", "properties", "geometry"}
 MIN_ROWS = 3
+# A summary's preview of a row shortens values to this; "rows" gives them whole.
 MAX_CELL = 80
-MAX_SCAN_CHARS = 8_000_000
 
 
 @dataclass
@@ -97,45 +96,35 @@ class Table:
             lines.append(("  FUTURE " if when and when > today else "  ") + compact(row))
         return "\n".join(lines)
 
-    def matching_rows(self, word: str, max_chars: int | None = None) -> str:
+    def matching_rows(self, word: str) -> str:
         """The rows holding ``word`` (any case), with the count: "is X listed?"."""
         needle = word.strip().lower()
-        hits = [compact(r) for r in self.rows
+        hits = [compact(r, full=True) for r in self.rows
                 if needle in json.dumps(r, ensure_ascii=False, default=str).lower()]
         head = f"[{self.id}] from {self.url}\n{len(hits)} of {len(self.rows)} rows contain {word.strip()!r}"
-        text = head + ("\n" + "\n".join(hits) if hits else "")
-        return text if max_chars is None else text[:max_chars]
+        return head + ("\n" + "\n".join(hits) if hits else "")
 
     @property
     def digest(self) -> str:
         return hashlib.sha1(json.dumps(self.rows, sort_keys=True, default=str).encode()).hexdigest()
 
-    def all_rows(self, max_chars: int | None = None) -> str:
-        """Every row. Past max_chars the newest end of a dated series is kept:
-        a cut from the top showed a daily file's 1940s and lost 2026."""
+    def all_rows(self, newest_first: bool = False) -> str:
+        """Every row. With ``newest_first`` a dated series that runs oldest
+        first is given newest first, so a reader going through it in parts
+        meets the recent rows first."""
         head = f"[{self.id}] from {self.url}"
-        lines = [compact(r) for r in self.rows]
-        text = head + "\n" + "\n".join(lines)
-        if max_chars is None or len(text) <= max_chars:
-            return text
-        first, last = (_row_date(self.rows[0]), _row_date(self.rows[-1])) if self.rows else (None, None)
-        newest_first = bool(first and last and first > last)
-        ordered = lines if newest_first else lines[::-1]
-        kept, used = [], len(head) + 100
-        for line in ordered:
-            if used + len(line) + 1 > max_chars:
-                break
-            kept.append(line)
-            used += len(line) + 1
-        if not newest_first:
-            kept.reverse()
-        where = "last" if newest_first else "first"
-        return (f"{head}\n[{where} {len(lines) - len(kept):,} of {len(lines):,} rows omitted for length]\n"
-                + "\n".join(kept))
+        lines = [compact(r, full=True) for r in self.rows]
+        if newest_first and self.rows:
+            first, last = _row_date(self.rows[0]), _row_date(self.rows[-1])
+            if first and last and first < last:
+                return f"{head} (all {len(lines):,} rows, newest first)\n" + "\n".join(reversed(lines))
+        return head + "\n" + "\n".join(lines)
 
 
-def compact(value) -> str:
-    """One-line JSON with long or deeply nested values cut down."""
+def compact(value, full: bool = False) -> str:
+    """One-line JSON of a row. For a table's summary (``full`` False) long or
+    deeply nested values are shortened; the "rows" action gives rows ``full``,
+    every value whole."""
     def small_flat(v) -> bool:
         # A short run of plain values (coordinates [lon, lat], {"en": "Sharks"})
         # costs a few characters at any depth; on Q46580 the ping positions were
@@ -146,7 +135,13 @@ def compact(value) -> str:
     def shrink(v, depth):
         if isinstance(v, str):
             v = v[2:] if v.startswith("$D") else v  # Next.js date marker
-            return v if len(v) <= MAX_CELL else v[:MAX_CELL] + "..."
+            return v if full or len(v) <= MAX_CELL else v[:MAX_CELL] + "..."
+        if full:
+            if isinstance(v, dict):
+                return {k: shrink(x, depth + 1) for k, x in v.items()}
+            if isinstance(v, list):
+                return [shrink(x, depth + 1) for x in v]
+            return v
         if isinstance(v, dict):
             return ({k: shrink(x, depth + 1) for k, x in v.items()} if depth < 2 or small_flat(v)
                     else "{...}")
@@ -187,7 +182,6 @@ def _arrays_of_objects(text: str) -> list[tuple[list, str]]:
     """Every JSON array of objects in ``text``, with ~200 chars of text before it."""
     decoder = json.JSONDecoder()
     found, i = [], 0
-    text = text[:MAX_SCAN_CHARS]
     while True:
         i = text.find("[{", i)
         if i < 0:
@@ -243,7 +237,7 @@ def _delimited_table(text: str) -> tuple[list[dict], str] | None:
     """(rows, notes) of a CSV/TSV body, or None if it is not one. Leading
     "#" lines are notes (units, column meanings); the first other line must be
     a header of distinct names, and nearly every line must have its width."""
-    lines, notes = text[:MAX_SCAN_CHARS].splitlines(), []
+    lines, notes = text.splitlines(), []
     while lines and (not lines[0].strip() or lines[0].lstrip().startswith("#")):
         notes.append(lines.pop(0).strip().lstrip("#").strip())
     if len(lines) <= MIN_ROWS:
@@ -268,7 +262,7 @@ def _delimited_table(text: str) -> tuple[list[dict], str] | None:
     # description of the file need not.
     defining = [n for n in notes if n.split(":")[0].strip() in header or n.lower().startswith("units")]
     notes = defining + [n for n in notes if n and n not in defining]
-    return rows, " / ".join(notes)[:MAX_NOTES_CHARS]
+    return rows, " / ".join(notes)
 
 
 # A <pre> block's text; a page may never close it (the USACE lake reports don't).
@@ -346,7 +340,7 @@ def _text_tables(text: str) -> list[tuple[list[dict], str]]:
     tables" and a 700-char excerpt, a specialist agent took the page for cut
     off after day 2 and filled 2 of the 11 years it was sent for.
     """
-    lines = text[:MAX_SCAN_CHARS].splitlines()
+    lines = text.splitlines()
     out, i = [], 0
     while i < len(lines):
         if RULE_LINE.match(lines[i]):
@@ -401,15 +395,14 @@ def _text_table(run: list[list[str]], before: list[str]) -> tuple[list[dict], st
         names.append(name if seen[name] == 1 else f"{name} ({seen[name]})")
     context = [line.strip() for line in before if line.strip() and not RULE_LINE.match(line)]
     return ([dict(zip(names, cells)) for cells in body],
-            " / ".join(context[-MAX_CONTEXT_LINES:])[:MAX_NOTES_CHARS])
+            " / ".join(context[-MAX_CONTEXT_LINES:]))
 
 
 def _pre_texts(page_html: str) -> list[str]:
     """The text of each <pre> block, tags removed, line breaks kept."""
-    return [html_module.unescape(TAG.sub("", block)) for block in PRE_BLOCK.findall(page_html[:MAX_SCAN_CHARS])]
+    return [html_module.unescape(TAG.sub("", block)) for block in PRE_BLOCK.findall(page_html)]
 
 
-MAX_XML_CELL = 300
 
 
 def _local(tag: str) -> str:
@@ -430,7 +423,7 @@ def _xml_records(text: str) -> list[tuple[list[dict], str]]:
     """
     import xml.etree.ElementTree as ET
 
-    body = text[:MAX_SCAN_CHARS].lstrip("﻿ \t\r\n")
+    body = text.lstrip("﻿ \t\r\n")
     # Entity declarations are how an XML file is made to expand without bound.
     if not body.startswith("<") or "<!ENTITY" in body[:100_000].upper():
         return []
@@ -445,7 +438,7 @@ def _xml_records(text: str) -> list[tuple[list[dict], str]]:
         def walk(node, parent: str) -> None:
             children = list(node)
             if not children:
-                value = " ".join((node.text or "").split())[:MAX_XML_CELL]
+                value = " ".join((node.text or "").split())
                 if value:
                     name = _local(node.tag)
                     # The same field name under two parents (a "value" in two
@@ -546,7 +539,7 @@ def _html_tables(page_html: str) -> list[tuple[list[dict], str]]:
     the first row; rows of another width (section headings) are left out."""
     parser = _HtmlTables()
     try:
-        parser.feed(page_html[:MAX_SCAN_CHARS])
+        parser.feed(page_html)
         parser.close()
     except Exception:  # malformed markup: keep whatever was read
         pass

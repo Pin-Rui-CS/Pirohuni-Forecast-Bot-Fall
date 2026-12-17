@@ -96,7 +96,7 @@ def claims(text: str, *, seen: set | None = None, limit: int | None = None) -> l
         if key in seen:
             continue
         seen.add(key)
-        out.append(Fact(LEAD.sub("", line).strip()[:240], source, key, line_no, line))
+        out.append(Fact(LEAD.sub("", line).strip(), source, key, line_no, line))
         if limit is not None and len(out) >= limit:
             break
     return out

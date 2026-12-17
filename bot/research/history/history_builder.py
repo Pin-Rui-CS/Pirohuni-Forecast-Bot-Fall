@@ -61,7 +61,6 @@ MAX_QUERIES_PER_SEARCH = 3
 MAX_SAME_FIELD_DOCUMENTS = 40
 WALL_SECONDS = float(os.getenv("HISTORY_BUILDER_TIMEOUT_SECONDS", "1600"))
 MAX_START_HITS = 30
-_MAX_BACKGROUND_CHARS = 3_000
 
 
 def enabled() -> bool:
@@ -84,7 +83,7 @@ def start_hits() -> list[str]:
         if hit.url in seen:
             continue
         seen.add(hit.url)
-        lines.append(f"{' '.join(hit.title.split())[:90] or '(no title)'} -- {hit.url}")
+        lines.append(f"{' '.join(hit.title.split()) or '(no title)'} -- {hit.url}")
     return lines[:MAX_START_HITS]
 
 
@@ -102,7 +101,7 @@ def _system_prompt(*, title: str, resolution_criteria: str, fine_print: str, bac
 Question: {title}
 Resolution criteria: {resolution_criteria}
 {('Fine print: ' + fine_print) if fine_print.strip() else ''}
-{('Background: ' + background[:_MAX_BACKGROUND_CHARS]) if background.strip() else ''}
+{('Background: ' + background) if background.strip() else ''}
 
 What the bot's evidence plan asked research to find:
 {artifact.strip() or '(the plan named nothing specific)'}
@@ -286,7 +285,7 @@ async def _same_field(action: dict, *, store: TableStore, pages: PageReader, cli
     rows, skipped = [], []
     for url in urls:
         if url in errors:
-            skipped.append(f"{url}: could not be read ({errors[url][:80]})")
+            skipped.append(f"{url}: could not be read ({errors[url]})")
             continue
         reading = same_field.read(pages.texts.get(url, ""), learned)
         if reading.value is None or not reading.date:
@@ -420,9 +419,9 @@ async def drive(*, system: str, store: TableStore, pages: PageReader, budget: se
         async def rows(action: dict) -> str:
             return pages.rows(str(action.get("table")), str(action.get("contains") or ""))
 
-        async def chart(action: dict) -> str:
-            return await pages.chart(client, str(action.get("url") or ""), loop.int_arg(action, "page") or None,
-                                     list(action.get("values") or []))
+        async def image(action: dict) -> str:
+            return await pages.image(client, str(action.get("url") or ""), loop.int_arg(action, "page") or None,
+                                     list(action.get("values") or []), str(action.get("read") or ""))
 
         async def api_docs(action: dict) -> str:
             return await pages.api_docs(client, action.get("api") or "", action.get("need") or "",
@@ -524,7 +523,7 @@ async def drive(*, system: str, store: TableStore, pages: PageReader, budget: se
             opening="\n\n".join(parts),
             handlers={**{name: with_carried(handler) for name, handler in (
                           ("plan", plan), ("search", search), ("fetch", fetch), ("text", text),
-                          ("find", find), ("rows", rows), ("chart", chart), ("api_docs", api_docs), ("api", api),
+                          ("find", find), ("rows", rows), ("image", image), ("api_docs", api_docs), ("api", api),
                           ("same_field", same_field_action))},
                       "add_rows": add_rows, "count": count, "add_quotes": add_quotes,
                       **({"items": set_items} if track_items else {})},

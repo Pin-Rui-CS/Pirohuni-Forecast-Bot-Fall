@@ -5,16 +5,10 @@ import json
 from bot.llm.client import call_llm
 from bot.llm.cost_manager import HardLimitExceededError
 from bot.research.search import query_settings
-from bot.utils import _truncate_text
 from bot.trace import research_trace
 
 
 DEFAULT_EVIDENCE_PLAN_MODEL = "anthropic/claude-sonnet-5"
-# Safety net, not a routine cut. At 12,000 this discarded 44% of the AskNews
-# block by position — the plan named the required artifact from the surviving
-# head, but which 56% it saw was decided by article order. AskNews is now
-# filtered for relevance before this call, so the whole filtered block fits.
-_MAX_ASKNEWS_CHARS = 40_000
 
 # Section headings that callers pick out of the formatted plan by name
 # (plan_sections). Both _format_plan and _fallback_plan use these constants,
@@ -159,7 +153,7 @@ Fine print:
 {fine_print or "Not provided."}
 
 AskNews research already gathered:
-{_truncate_text(asknews_research or "No AskNews research was available.", _MAX_ASKNEWS_CHARS)}
+{asknews_research or "No AskNews research was available."}
 
 Return only valid JSON in this shape:
 {{

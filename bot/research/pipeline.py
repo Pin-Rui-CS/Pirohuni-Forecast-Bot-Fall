@@ -23,34 +23,21 @@ from bot.research.search import query_settings, search_service, web_search
 # The near-duplicate test lives with the shared search function, which uses it
 # to keep every tool from repeating a search.
 from bot.research.search.search_service import same_query
-from bot.utils import _truncate_text, find_future_full_dates
+from bot.utils import find_future_full_dates
 from bot.trace import research_trace
 from bot.trace import source_ledger
 
 logger = logging.getLogger(__name__)
 
 ARTIFACT_CHECK_MODEL = "anthropic/claude-sonnet-5"
-# Total budget for the research excerpt handed to the artifact check. Raised
-# from 40K when the fixed 8K-per-section head-cut below was removed: on Sonnet
-# the extra 20K chars costs ~$0.01 per check, which is negligible next to the
-# cost of the check declaring a retrieved artifact "missing" (44512).
-_MAX_ARTIFACT_CHECK_INPUT_CHARS = 60_000
-# Floor so a small section is never squeezed to nothing by a large sibling.
-_MIN_ARTIFACT_CHECK_SECTION_CHARS = 4_000
-# When a section must be cut, keep this share as head and the rest as tail.
-# Purely head-keeping is what lost 44512: the retrieved by-sport table sat
-# 8,717 chars into a 13,163-char retry section and the 8K head-cut missed it
-# by 717 chars, so the post-retry refresh re-declared the artifact missing.
-_ARTIFACT_CHECK_HEAD_SHARE = 0.6
-# Budget multipliers by section priority (retry, resolution, plan, other).
-# The retry section is weighted heaviest: it is the only section produced
-# specifically to close the gap this check flagged, so squeezing it is
-# self-defeating.
-_ARTIFACT_CHECK_PRIORITY_WEIGHTS = (3.0, 2.0, 1.5, 1.0)
+# The artifact check reads every research section whole. Until 2026-12-17 they
+# were fitted into 60,000 chars (head and tail kept, the middle elided); in 98
+# runs the research ran to ~250,000 chars. The check's SoCLaaS models hold
+# 262,144 tokens (Qwen 3.8) to 1,048,576 (the others).
 # Priority band for the Evidence Plan section. It is filtered out of the
 # artifact check's research excerpt (it has its own prompt slot there) but the
-# band is kept so the sort order and the weight table stay aligned, and so any
-# other caller of fit_artifact_check_sections still ranks it above bulk research.
+# band is kept so the sort order stays aligned, and so any other caller of
+# fit_artifact_check_sections still ranks it above bulk research.
 _PRIORITY_EVIDENCE_PLAN = 2
 _MAX_RETRY_QUERIES = 4  # per retry plan
 # Specialist agents the check may send (bot.research.specialist.MAX_AGENTS).
@@ -325,7 +312,6 @@ async def run_research(
     market_question = _join_research_context(
         ("Forecasting question", title),
         ("Evidence plan for direct market search", market_plan),
-        max_chars=4_000,
     )
 
     # Stage 3: remaining providers in parallel.
@@ -733,20 +719,15 @@ async def run_research(
     raw_research_view = _apply_artifact_status_banner(
         _build_raw_research_view(included_results), artifact_check
     )
-    # Saved so a diagnosis can see what the raw-research forecaster read and
-    # whether the view's character cap cut it (runs.md stores only the brief prompt).
+    # Saved so a diagnosis can see what the raw-research forecaster read
+    # (runs.md stores only the brief prompt).
     research_trace.emit(
         "raw_view",
         "raw research view (raw-research forecaster input)",
         raw_research_view,
-        meta={"chars": len(raw_research_view),
-              "uncapped_chars": sum(len(c or "") for _, c in included_results),
-              "cap": _RAW_VIEW_MAX_CHARS},
+        meta={"chars": len(raw_research_view)},
         reads=[research_trace.ref_section(n) for n, _ in included_results] + [final_check_ref],
         writes=[research_trace.ref_doc("raw_view")],
-        cuts=[{"kept": _RAW_VIEW_MAX_CHARS, "of": sum(len(c or "") for _, c in included_results),
-               "reason": "raw view cap"}]
-        if sum(len(c or "") for _, c in included_results) > _RAW_VIEW_MAX_CHARS else None,
         kind="code", lane="*",
     )
 
@@ -864,7 +845,7 @@ def _search_failure_reason(content: str | None) -> str:
         return "Qwen/SoCLaaS unavailable"
     if "QwenLadderFailed" in detail:
         return "a Qwen step failed"
-    return " ".join(detail.split())[:120] or "unavailable"
+    return " ".join(detail.split()) or "unavailable"
 
 
 def _select_retry_provider_label(
@@ -914,11 +895,8 @@ def _apply_degradation_warning(report: str, degraded_search_providers: list[str]
     return f"{warning}\n\n{report}"
 
 
-# Ceiling for the heterogeneous run's raw-research prompt. Generous by design
-# (Sonnet's 1M context takes it easily; ~50K tokens ≈ $0.15 worst case) so the
-# raw view is genuinely raw. On the rare question whose research exceeds it,
-# the cut is announced in-band — never silent.
-_RAW_VIEW_MAX_CHARS = 200_000
+# The raw view goes to its forecaster whole. Until 2026-12-17 it was cut at
+# 200,000 chars, which cut 89 of 98 runs (2026-11-20 to 12-16).
 
 
 def _build_raw_research_view(provider_results: list[tuple[str, str]]) -> str:
@@ -930,13 +908,6 @@ def _build_raw_research_view(provider_results: list[tuple[str, str]]) -> str:
     joined = "\n\n---\n\n".join(
         f"## Provider: {name}\n{content}" for name, content in provider_results
     )
-    if len(joined) > _RAW_VIEW_MAX_CHARS:
-        dropped = len(joined) - _RAW_VIEW_MAX_CHARS
-        joined = joined[:_RAW_VIEW_MAX_CHARS].rstrip() + (
-            f"\n\n[RAW VIEW TRUNCATED — {dropped:,} chars beyond this point were "
-            f"cut for prompt-size limits. The compiled brief the other ensemble "
-            f"members read covers the full research.]"
-        )
     return joined
 
 
@@ -1346,10 +1317,9 @@ def _start_specialists(run_provider, artifact_check: dict | None, *, title: str,
 def _artifact_check_section_priority(name: str) -> int:
     """Sort key: the sections most likely to carry the artifact go first.
 
-    Ordering matters because the total budget is the last cut applied. The
-    focused retry exists solely to close the gap the check just flagged, so its
-    output must never be the part that falls off the end — in 44512 the retry
-    section was serialized last and lost.
+    The focused retry exists solely to close the gap the check just flagged, so
+    it is read first (in 44512, when sections were still cut to a budget, the
+    retry section was serialized last and lost).
     """
     lowered = name.lower()
     # The specialist agents, like the retry, were sent to close the gap.
@@ -1364,99 +1334,13 @@ def _artifact_check_section_priority(name: str) -> int:
     return 3
 
 
-def _head_tail_truncate(text: str, max_chars: int) -> str:
-    """Keep the head AND the tail, eliding the middle with a visible marker.
-
-    A provider section is not front-loaded: extract reports lead with the
-    resolution source and put the retrieved tables and rows further down, so a
-    head-only cut preferentially discards exactly the values the check is
-    looking for.
-    """
-    text = str(text or "").strip()
-    if len(text) <= max_chars:
-        return text
-    marker = "\n\n[... middle of this section elided to fit the artifact-check budget ...]\n\n"
-    if max_chars <= len(marker) + 200:
-        return _truncate_text(text, max_chars)
-    body = max_chars - len(marker)
-    head = int(body * _ARTIFACT_CHECK_HEAD_SHARE)
-    tail = body - head
-    return f"{text[:head].rstrip()}{marker}{text[-tail:].lstrip()}"
-
-
-def fit_artifact_check_sections(
-    provider_results: list[tuple[str, str]],
-    budget: int = _MAX_ARTIFACT_CHECK_INPUT_CHARS,
-) -> str:
-    """Render provider sections into the check's input budget.
-
-    Replaces a fixed ``_truncate_text(content, 8_000)`` per section followed by
-    a blind cut of the joined text. That combination had three failure modes,
-    all seen in 44512: a section was cut at 8K even when the total budget had
-    room to spare; the cut was head-only; and whichever section serialized last
-    lost whatever the total cap took. Here the budget is shared proportionally,
-    cuts keep both ends, and the retry section is ordered first.
-    """
+def fit_artifact_check_sections(provider_results: list[tuple[str, str]]) -> str:
+    """Every provider section, whole, the retry section first (see
+    _artifact_check_section_priority)."""
     sections = [(str(name), str(content or "").strip()) for name, content in provider_results]
     sections = [(name, content) for name, content in sections if content]
-    if not sections:
-        return ""
     sections.sort(key=lambda item: _artifact_check_section_priority(item[0]))
-
-    overhead = sum(len(f"## {name}\n") + 2 for name, _ in sections)
-    available = max(0, budget - overhead)
-    total = sum(len(content) for _, content in sections)
-    count = len(sections)
-
-    if total <= available:
-        allowances = [len(content) for _, content in sections]
-    else:
-        # Weighted water-filling. A purely proportional share is not enough:
-        # on the 44512 shape (13,163-char retry section among 75K of research)
-        # proportional gives the retry ~10.5K, and head+tail around that still
-        # elides the middle where the retrieved table sat. Weighting demand by
-        # section priority lets the retry — the section that exists *because*
-        # the check already failed once — be kept whole.
-        weights = [
-            _ARTIFACT_CHECK_PRIORITY_WEIGHTS[_artifact_check_section_priority(name)]
-            for name, _ in sections
-        ]
-        allowances = [0] * count
-        unsettled = set(range(count))
-        remaining = available
-        while unsettled:
-            pool = sum(weights[i] * len(sections[i][1]) for i in unsettled)
-            if pool <= 0:
-                break
-            shares = {
-                i: max(
-                    int(remaining * (weights[i] * len(sections[i][1]) / pool)),
-                    _MIN_ARTIFACT_CHECK_SECTION_CHARS,
-                )
-                for i in unsettled
-            }
-            # Sections that fit inside their share are settled whole; their
-            # unused remainder is redistributed to the ones still over.
-            fits = [i for i in unsettled if len(sections[i][1]) <= shares[i]]
-            if not fits:
-                for i in unsettled:
-                    allowances[i] = shares[i]
-                break
-            for i in fits:
-                allowances[i] = len(sections[i][1])
-                remaining -= allowances[i]
-                unsettled.discard(i)
-
-    rendered = [
-        f"## {name}\n{_head_tail_truncate(content, allowances[index])}"
-        for index, (name, content) in enumerate(sections)
-    ]
-    excerpt = "\n\n".join(rendered)
-    # Safety net only: proportional allocation plus the floor can overshoot by
-    # a little, never by a lot.
-    if len(excerpt) > budget:
-        excerpt = _head_tail_truncate(excerpt, budget)
-    return excerpt
+    return "\n\n".join(f"## {name}\n{content}" for name, content in sections)
 
 
 _TRIED_LIST_CAPS = {"read": 40, "failed": 20, "unread": 30}
@@ -1491,7 +1375,7 @@ def _already_tried_section() -> str:
     return "\n".join([
         block("Searches already run", queries),
         block("Pages read", list(read), _TRIED_LIST_CAPS["read"]),
-        block("Pages whose fetch failed", [f"{u} ({e[:80]})" for u, e in failed.items()],
+        block("Pages whose fetch failed", [f"{u} ({e})" for u, e in failed.items()],
               _TRIED_LIST_CAPS["failed"]),
         block("Pages a search returned but nobody read", unread, _TRIED_LIST_CAPS["unread"]),
     ])
@@ -1689,18 +1573,11 @@ def _extract_json_object(text: str) -> dict:
     raise ValueError(f"Could not extract JSON object from response: {text[:500]}")
 
 
-# Ceiling for the joined research context handed to query generation. Raised
-# from 18,000 once AskNews is filtered upstream: at 18K the AskNews block alone
-# (21,302 / 23,820 raw) overran the cap and discarded the evidence plan that
-# follows it. Sized so a filtered block plus the plan fits whole, with the cut
-# reserved for a filter that failed open.
-def _join_research_context(*parts: tuple[str, str | None], max_chars: int = 40_000) -> str:
+def _join_research_context(*parts: tuple[str, str | None]) -> str:
+    """The parts, labelled and joined whole (until 2026-12-17 cut at 40,000 chars)."""
     chunks = []
     for label, content in parts:
         text = str(content or "").strip()
         if text:
             chunks.append(f"## {label}\n{text}")
-    joined = "\n\n".join(chunks).strip()
-    if len(joined) <= max_chars:
-        return joined
-    return joined[:max_chars].rstrip() + "\n\n[Truncated for research context.]"
+    return "\n\n".join(chunks).strip()

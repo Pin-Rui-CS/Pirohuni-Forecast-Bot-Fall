@@ -10,7 +10,6 @@ from bs4.element import NavigableString, Tag
 
 from bot.scrapers.adapters.base import AdapterResult, UrlAdapter
 from bot.llm.client import call_llm
-from bot.utils import _truncate_text
 
 
 USER_AGENT = (
@@ -18,9 +17,6 @@ USER_AGENT = (
     "(https://github.com/Pin-Rui-CS/Pirohuni-Forecast-Bot-Fall; forecasting research)"
 )
 DEFAULT_EXTRACT_MODEL = "anthropic/claude-sonnet-5"
-MAX_WIKIPEDIA_SOURCE_CHARS = 80_000
-MAX_TABLE_ROWS = 80
-MAX_CELL_CHARS = 260
 
 
 class WikipediaAdapter(UrlAdapter):
@@ -79,7 +75,6 @@ class WikipediaAdapter(UrlAdapter):
             "description": payload.get("description"),
             "source_markdown_characters": len(source_markdown),
         }
-        source_markdown = _truncate_text(source_markdown, MAX_WIKIPEDIA_SOURCE_CHARS)
         extracted = await _extract_relevant_wikipedia_content(
             url=url,
             metadata=metadata,
@@ -313,8 +308,6 @@ def _table_to_markdown(table: Tag) -> str:
         if any(row):
             rows.append(row)
             header_flags.append(any(cell.name == "th" for cell in cells))
-        if len(rows) >= MAX_TABLE_ROWS:
-            break
     if not rows:
         return ""
 
@@ -333,13 +326,11 @@ def _table_to_markdown(table: Tag) -> str:
     lines.append("| " + " | ".join("---" for _ in header) + " |")
     for row in body:
         lines.append("| " + " | ".join(_escape_table_cell(cell) for cell in row) + " |")
-    if len(rows) >= MAX_TABLE_ROWS:
-        lines.append(f"\n[Table truncated after {MAX_TABLE_ROWS} rows by Wikipedia adapter.]")
     return "\n".join(lines)
 
 
 def _clean_table_cell(text: str) -> str:
-    return _truncate_text(_clean_inline_text(text), MAX_CELL_CHARS).replace("\n", " ")
+    return _clean_inline_text(text).replace("\n", " ")
 
 
 def _escape_table_cell(text: str) -> str:

@@ -166,7 +166,7 @@ async def search_with_fallback(
         except Exception as exc:
             detail = f"{type(exc).__name__}: {exc}"
             logger.warning("[web-search] %s search failed (%s); trying the next engine", engine.label, detail)
-            failures.append(f"{engine.label} ({' '.join(detail.split())[:120]})")
+            failures.append(f"{engine.label} ({' '.join(detail.split())})")
             if is_exhausting_error(detail, engine.label):
                 EXHAUSTED_ENGINES.add(engine.label)
             continue

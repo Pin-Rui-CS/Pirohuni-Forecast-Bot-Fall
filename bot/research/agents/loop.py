@@ -23,10 +23,10 @@ from bot.trace import research_trace
 
 logger = logging.getLogger(__name__)
 
-# The whole conversation stays inside the smallest context in the SoCLaaS
-# chain (Qwen is the fallback). Older tool results are cut first.
-MAX_CONVERSATION_CHARS = 300_000
-TRIMMED_RESULT_CHARS = 3_000
+# The conversation goes to the model whole, every turn. Until 2026-12-17 tool
+# results older than the newest were cut to 3,000 chars once it passed 300,000
+# chars, for Qwen 3.8's context; Qwen holds 262,144 tokens (about 900,000
+# chars), DeepSeek, MiniMax and GLM 1,048,576 (SoCLaaS /v1/models).
 
 Handler = Callable[[dict], Awaitable[str]]
 
@@ -61,18 +61,6 @@ def int_arg(action: dict, name: str, default: int = 0) -> int:
         return int(action.get(name) or default)
     except (TypeError, ValueError):
         return default
-
-
-def trim(messages: list[dict]) -> None:
-    """Cut the oldest tool results until the conversation fits."""
-    total = sum(len(m["content"]) for m in messages)
-    for message in messages[2:-1]:
-        if total <= MAX_CONVERSATION_CHARS:
-            return
-        if message["role"] == "user" and len(message["content"]) > TRIMMED_RESULT_CHARS:
-            total -= len(message["content"]) - TRIMMED_RESULT_CHARS
-            message["content"] = (message["content"][:TRIMMED_RESULT_CHARS]
-                                  + "\n[older tool result trimmed to save space]")
 
 
 async def ask(route: llm_provider.Route, messages: list[dict], label: str) -> Any:
@@ -160,7 +148,6 @@ async def run(*, system: str, handlers: dict[str, Handler], label: str, trace_st
                     outcome.final = final
                     return outcome
                 messages.append({"role": "user", "content": result})
-                trim(messages)
             outcome.stopped = f"the {max_turns}-turn limit"
     except (TimeoutError, qwen_ladder.QwenLadderFailed) as exc:
         outcome.stopped = f"{type(exc).__name__}: {exc}".rstrip(": ")

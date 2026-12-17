@@ -63,7 +63,6 @@ _CDX_COLLAPSE = "timestamp:6"
 
 _DEFAULT_MONTHS_BACK = 18
 _DEFAULT_MAX_SNAPSHOTS = 4
-_MAX_SNAPSHOT_CHARS = 15_000
 
 
 @dataclass(frozen=True)
@@ -150,7 +149,6 @@ async def list_captures(
 async def fetch_latest_snapshot_text(
     url: str,
     timeout: float = 30.0,
-    max_chars: int = _MAX_SNAPSHOT_CHARS,
 ) -> WaybackSnapshot | None:
     """Fetch the NEWEST archive capture of ``url`` as readable text.
 
@@ -171,7 +169,7 @@ async def fetch_latest_snapshot_text(
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
             response = await client.get(snapshot_url)
             response.raise_for_status()
-            text = _html_to_text(response.text)[:max_chars]
+            text = _html_to_text(response.text)
     except Exception as exc:
         logger.warning("Wayback latest-snapshot fetch failed for %s: %s", url, exc)
         return None
@@ -360,7 +358,7 @@ async def fetch_snapshot_history(
             try:
                 response = await client.get(snapshot_url)
                 response.raise_for_status()
-                text = _html_to_text(response.text)[:_MAX_SNAPSHOT_CHARS]
+                text = _html_to_text(response.text)
             except Exception as exc:
                 logger.warning(
                     "Wayback snapshot fetch failed for %s @ %s: %s", url, timestamp, exc

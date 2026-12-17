@@ -38,8 +38,6 @@ logger = logging.getLogger(__name__)
 # Routed by label: "<platform>/market-comparison" falls under the platform's
 # research prefix, so it runs where that platform's relevance scoring runs.
 COMPARISON_MODEL = "anthropic/claude-sonnet-5"
-MAX_MARKET_TEXT_CHARS = 3_000
-MAX_QUESTION_CHARS = 4_000
 
 SAME, UPPER, LOWER, CLOSE, RELATED = (
     "Same question", "Upper limit", "Lower limit", "Close estimate", "Related only")
@@ -92,11 +90,11 @@ def _clean_items(value) -> list[dict]:
 
 def _prompt(question: str, markets: list[str]) -> str:
     today = datetime.date.today().isoformat()
-    numbered = "\n\n".join(f"MARKET {i + 1}:\n{text[:MAX_MARKET_TEXT_CHARS]}" for i, text in enumerate(markets))
+    numbered = "\n\n".join(f"MARKET {i + 1}:\n{text}" for i, text in enumerate(markets))
     return f"""Compare each prediction market below with this forecasting question.
 
 FORECASTING QUESTION (title, resolution criteria, fine print):
-{question[:MAX_QUESTION_CHARS]}
+{question}
 
 {numbered}
 
@@ -124,12 +122,12 @@ Return only JSON, one object per market in order:
 
 def _quantity_prompt(question: str, markets: list[str]) -> str:
     today = datetime.date.today().isoformat()
-    numbered = "\n\n".join(f"MARKET {i + 1}:\n{text[:MAX_MARKET_TEXT_CHARS]}" for i, text in enumerate(markets))
+    numbered = "\n\n".join(f"MARKET {i + 1}:\n{text}" for i, text in enumerate(markets))
     return f"""This forecasting question asks for a NUMBER (how much, how many, or when). Compare
 each prediction market below with it: does the market measure the same quantity?
 
 FORECASTING QUESTION (title, resolution criteria, fine print):
-{question[:MAX_QUESTION_CHARS]}
+{question}
 
 {numbered}
 

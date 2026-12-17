@@ -21,7 +21,6 @@ logger = logging.getLogger(__name__)
 
 LABEL = "forecast-comment"
 MAX_POSTED_CHARS = 1200
-_MAX_INPUT_CHARS = 60_000
 
 _PROMPT = """You are writing the public comment a forecasting bot posts next to its forecast.
 
@@ -80,10 +79,10 @@ async def short_comment(*, title: str, question_type: str, forecast: object,
         if not _qwen_available():
             logger.info("[forecast-comment] SoCLaaS Qwen not configured; posting excerpt")
             return fallback_comment(full_comment)
-        rationale = full_comment[:_MAX_INPUT_CHARS]
+        rationale = full_comment
         answer = await call_llm(
             _PROMPT.format(title=title, question_type=question_type or "unknown",
-                           forecast=str(forecast)[:400], rationale=rationale),
+                           forecast=str(forecast), rationale=rationale),
             model=llm_provider.QWEN_RESEARCH_MODEL,
             temperature=0.3,
             _label=LABEL,
