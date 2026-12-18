@@ -8,10 +8,11 @@ separator stripped ("...02079K305596807916700SHDFND2,4,111670000..."). A model
 then split 16,700 shares into 16,700,000 and the brief carried a false
 122.7M-share baseline against the question's 105,979,600.
 
-EDGAR serves these files to a client that says what it is. This adapter
-identifies itself exactly as the public-data kit already does on every run
-(apiagent-kit/src/core/http.ts: APIAGENT_UA_PRODUCT / APIAGENT_UA_URL, plus
-SEC_EDGAR_CONTACT when set), and to sec.gov only.
+EDGAR serves these files to a client that says what it is. This reader
+identifies itself with APIAGENT_UA_PRODUCT / APIAGENT_UA_URL, plus
+SEC_EDGAR_CONTACT when set (the names the removed apiagent-kit used, kept so
+the configured values still apply), to sec.gov only; the API Caller sends the
+same name to data.sec.gov.
 
 Scope: the data files under /Archives/edgar/ (.xml, .txt, .json). The
 "xslForm..." addresses EDGAR links from a filing index are the same XML dressed

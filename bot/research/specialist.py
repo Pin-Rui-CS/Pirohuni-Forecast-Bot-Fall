@@ -124,7 +124,7 @@ Your task may ask for several separate facts (ITEMS). {'They are listed for you 
 'Your FIRST action lists them: {"action": "items", "items": ["each separate fact the task asks for", "..."]}.'}
 Tie every quote to its item: {{"url": "...", "quote": "...", "item": 2}}. Work through every item: a
 number that no page shows (how many of something, a total, a filtered count) may be in the site's API
--- see "api_docs" and "api" with "all_pages". Finish only when each item has a quote, or say what you
+-- ask it with "ask_api". Finish only when each item has a quote, or say what you
 tried for it in the final action's "not_found"; a final that leaves an item unaccounted for is
 sent back once."""
     return f"""You are a specialist research step of a forecasting bot. Today is {today}.
@@ -173,7 +173,8 @@ async def run(task: Task, *, title: str, resolution_criteria: str = "", fine_pri
     """One specialist's section, or "" when it kept nothing."""
     today = today or date.today()
     source_ledger.set_source_context(f"{SECTION_PREFIX} ({task.kind})", "artifact retry")
-    pages = PageReader(None, engine=LABEL, max_pages=MAX_PAGES, max_paid_fetches=MAX_PAID_FETCHES)
+    pages = PageReader(None, engine=LABEL, max_pages=MAX_PAGES, max_paid_fetches=MAX_PAID_FETCHES,
+                       title=title, resolution_criteria=resolution_criteria)
     store = TableStore(pages.has_text, target_date, max_notes=MAX_QUOTES,
                        notes_heading="Quotes found" if task.kind == "quotes" else "Also noted while reading")
     budget = search_service.SearchBudget(MAX_SEARCHES)

@@ -22,7 +22,15 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from bot.research.agents import image_reader
-from bot.research.agents.api_caller import KNOWN_APIS, ApiCaller, known_api_for
+from bot.research.agents.api_agent import api_list
+from bot.research.agents.api_caller import (
+    KNOWN_DATA_FILES,
+    ApiCaller,
+    api_request_for,
+    fetch_api_address,
+    find_known_api,
+    known_api_for,
+)
 from bot.research.agents.api_caller import host_of as api_host
 from bot.research.resolution import series_discovery
 from bot.research.resolution.embedded_tables import Table, extract_tables, visible_text
@@ -118,11 +126,12 @@ FLATTENED_WARNING = (
 
 PLAIN_DOWNLOAD = "plain download"
 API_REQUEST = "api"
+ENGINE_API_CALLER = "api-caller"
 TOOL_REPLY = "tool reply"
 
 
 def actions_guide(max_pages: int, where: str = "on any site") -> str:
-    """The prompt text describing fetch, text, find, rows, image, api_docs and api, for every agent
+    """The prompt text describing fetch, text, find, rows, image and ask_api, for every agent
     that reads pages through a PageReader. Kept here, beside the code it
     describes, so all agents are told the same thing and a change to a tool
     changes what they are told.
@@ -169,29 +178,24 @@ def actions_guide(max_pages: int, where: str = "on any site") -> str:
       Without "read": "values" when "values" is given, else "text". A number that is also in a
       page's text or table is read from there: a picture is read by a model and can be misread.
       Each read takes a minute or more.
-  {{"action": "api_docs", "api": "metaculus.com", "need": "what you want, in words"}}
-      A site's WHOLE API: where its machine-readable spec comes from and how current it is, the
-      endpoints that best match "need", and every endpoint with its parameters and allowed values
-      (for a large API, every endpoint's path, with the full text kept for "text" and "find"). Look
-      through all of it: a filter on a list endpoint often answers what no single page shows.
-      "endpoint": "/path" gives one endpoint; "under": "/path" every endpoint under a path. "api" is a
-      site, the API's docs page or its spec address. With no spec it says so: then read the API's
-      docs pages with "fetch" and "text" and call it with "api".
-      Verified specs: {_api_names(spec=True)}. The bot holds keys for {_api_names(key=True)} and adds them
-      itself -- never write a key.
-  {{"action": "api", "url": "https://...", "params": {{"name": "value"}}, "all_pages": false}}
-      One GET request to an API; the reply is read like a page (tables, "text", "find", "rows").
-      "all_pages": true reads every page of a list and gives the item count -- the way to count
-      the items that match a filter. A parameter or value the spec does not list
-      is refused, because APIs ignore a wrong one silently and return unfiltered data;
-      "allow_unlisted": true sends it anyway and checks whether it changed the reply. Use an API
-      for what pages do not show: counts, filtered lists, full histories. Counts as one page."""
+  {{"action": "ask_api", "api": "Metaculus", "find": "what you want from it, in plain words",
+    "known": "ids, codes or names you already have", "window": "the dates wanted"}}
+      Hands a request to the API Caller, which reads the API's documentation and queries the API
+      as many times as it takes, then returns the items that answer, copied from the API's replies,
+      with "found", "partly found" or "not available". Use it for what pages do not show: counts,
+      filtered lists, full histories, exact series. Say exactly what you want ("the number of
+      resolved questions in tournament 33121", "daily closing values of series DGS10 since
+      2024-01-01"). "api" is a name from the list below, or for an API not on it, give its
+      documentation address as "docs". The bot holds the keys -- never write one. Counts as one
+      page; the reply is read like a page ("text", "find", "rows").
+      APIs the bot knows:
+{api_list()}
+      Data files (no API: read them with "fetch"):
+{_data_files()}"""
 
 
-def _api_names(spec: bool = False, key: bool = False) -> str:
-    """The known APIs, from api_caller.KNOWN_APIS, so the prompt cannot drift from the code."""
-    names = [a.name for a in KNOWN_APIS if (not spec or a.spec_url) and (not key or a.key_env)]
-    return ", ".join(names) or "none"
+def _data_files() -> str:
+    return "\n".join(f"      - {name}: {url} -- {holds}" for name, url, holds in KNOWN_DATA_FILES)
 
 
 def read_by(engine: str) -> str:
@@ -205,6 +209,7 @@ def read_by(engine: str) -> str:
 
     names = {
         PLAIN_DOWNLOAD: "plain download (the page as the site serves it)",
+        ENGINE_API_CALLER: "the API Caller (items copied from the API's own replies)",
         source_ledger.ENGINE_FIRECRAWL: "Firecrawl (paid; the page converted to text)",
         ENGINE_FIRECRAWL_RENDER: "Firecrawl after running the page's scripts (paid)",
         source_ledger.ENGINE_CRAWL4AI_BASIC: "Crawl4AI (free browser; the page converted to text)",
@@ -214,9 +219,7 @@ def read_by(engine: str) -> str:
         API_REQUEST: "the site's API (a GET request, with the bot's key where it holds one)",
         TOOL_REPLY: "an earlier tool reply, kept whole",
     }
-    if engine in ("adapter-raw:api", "adapter:api"):
-        label = names[API_REQUEST]
-    elif engine.startswith("adapter-raw:"):
+    if engine.startswith("adapter-raw:"):
         label = f"the {engine.split(':', 1)[1]} site reader (the site's own copy of the page)"
     elif engine.startswith("adapter:"):
         label = f"the {engine.split(':', 1)[1]} site reader (its own extract of the page, not the page itself)"
@@ -331,7 +334,7 @@ def _img_src(tag: str) -> str:
 
 
 class PageReader:
-    """The fetch / text / source / find / rows / image / api_docs / api tools of one agent run.
+    """The fetch / text / source / find / rows / image / ask_api tools of one agent run.
 
     ``hosts``: the sites that may be fetched, or None for any site. With a set,
     the sites those pages' own code calls are added as they are seen -- one
@@ -340,7 +343,7 @@ class PageReader:
     """
 
     def __init__(self, hosts: set[str] | None, *, engine: str, max_pages: int,
-                 max_paid_fetches: int | None = None):
+                 max_paid_fetches: int | None = None, title: str = "", resolution_criteria: str = ""):
         self.site_hosts = set(hosts) if hosts is not None else None
         self.hosts = set(hosts) if hosts is not None else None
         self.engine = engine
@@ -367,8 +370,12 @@ class PageReader:
         # and rows), so a value quoted from a table can be checked too.
         self.shown: dict[str, list[str]] = {}
         self._squashed: dict[tuple[str, str, int], str] = {}
-        # API access for the "api_docs" and "api" actions.
+        # The question, handed to the API Caller with each "ask_api" (what the words mean).
+        self.title = title
+        self.resolution_criteria = resolution_criteria
+        # Reads addresses that are requests to a known API, with its key.
         self.api_caller = ApiCaller()
+        self.api_asks = 0
         # Sites whose API the model has been told about (once per site).
         self.api_hinted: set[str] = set()
         # Downloaded files for the "image" action: url -> (bytes, content type).
@@ -423,23 +430,19 @@ class PageReader:
         The adapter's usual output will not do here: it is a model's summary
         of the page, and a row's quote must be checked against the page itself.
         """
-        try:
-            from bot.scrapers.adapters import find_adapter
-
-            first = find_adapter(url)
-        except Exception:  # noqa: BLE001 - adapters are optional
-            first = None
-        if getattr(first, "first", False):
-            adapter = first
-            # An API address: read with the bot's key, not downloaded without it.
+        if api_request_for(url) is not None:
+            # A request to a known API: read with the bot's key, not downloaded without it.
             try:
-                raw = await adapter.raw_page(url)
+                status, raw, kind = await fetch_api_address(url)
             except Exception as exc:  # noqa: BLE001 - the plain download and the Fetcher still try
-                logger.info("[page-tools] %s adapter failed for %s: %s: %s", adapter.name, url, type(exc).__name__, exc)
-                raw = None
-            if raw:
-                self.method[url] = f"adapter-raw:{adapter.name}"
-                return (raw, adapter.raw_content_type, url), ""
+                logger.info("[page-tools] API address failed for %s: %s: %s", url, type(exc).__name__, exc)
+                status, raw, kind = 0, "", ""
+            if status in GONE_STATUSES:
+                self.missing[url] = status
+                return None, f"HTTP {status}"
+            if 200 <= status < 300 and raw:
+                self.method[url] = API_REQUEST
+                return (raw, kind, url), ""
         try:
             with sources.recorded_elsewhere():   # its text is saved by the caller (agent_page)
                 fetched = await series_discovery._fetch(client, url)
@@ -461,9 +464,7 @@ class PageReader:
             from bot.scrapers.adapters import find_adapter
 
             adapter = find_adapter(url)
-            # (an adapter asked first is not asked twice)
-            raw = await adapter.raw_page(url) if adapter is not None and not getattr(adapter, "first", False) \
-                else None
+            raw = await adapter.raw_page(url) if adapter is not None else None
         except Exception as exc:  # noqa: BLE001 - an adapter failure leaves the Fetcher to try
             logger.info("[page-tools] adapter raw page failed for %s: %s: %s", url, type(exc).__name__, exc)
             raw = None
@@ -505,7 +506,7 @@ class PageReader:
                                        ok=bool(archived), chars=len(archived), error=f"HTTP {status}")
         notice = (f"HTTP {status} from the site, also when asked as a browser: this address does not exist "
                   "there. Do not try it again with other parameters or spellings; take addresses from a "
-                  "page that links to them, from the site's code, or from its API (\"api_docs\").")
+                  "page that links to them, from the site's code, or from its API (\"ask_api\").")
         if not archived:
             return f"## {prefix} {url}\n{notice} The Wayback Machine has no copy either.", ""
         self.method[url] = ENGINE_WAYBACK
@@ -886,73 +887,64 @@ class PageReader:
             return ""
         self.api_hinted.add(api.host)
         return (f"\nthis site has an API ({api.name}" + (", key held by the bot" if api.key_env else "")
-                + f"): see {{\"action\": \"api_docs\", \"api\": \"{api.host}\", \"need\": \"...\"}}")
+                + f"): {{\"action\": \"ask_api\", \"api\": \"{api.name}\", \"find\": \"...\"}}")
 
-    def _api_allowed(self, url: str) -> bool:
-        """A reader limited to some sites may also call those sites' APIs
+    def _api_allowed(self, api: str, docs: str) -> bool:
+        """A reader limited to some sites may ask only those sites' APIs
         (kalshi.com's data is on api.elections.kalshi.com)."""
-        if self.allowed(url):
+        if self.hosts is None:
             return True
-        api = known_api_for(url)
-        return bool(api and self.hosts and any(api_host(h) == site or api_host(h).endswith("." + site)
-                                               for h in self.hosts for site in api.sites))
+        known = find_known_api(api) or (known_api_for(docs) if docs else None)
+        if known is None:
+            return bool(docs) and self.allowed(docs)
+        return any(api_host(h) == d or api_host(h).endswith("." + d)
+                   for h in self.hosts for d in (known.host, *known.sites))
 
-    async def api_docs(self, client: httpx.AsyncClient, api: str, need: str = "", endpoint: str = "",
-                       under: str = "") -> str:
-        self.api_caller.last_listing = None
-        shown = await self.api_caller.docs(client, str(api or ""), need=str(need or ""),
-                                           endpoint=str(endpoint or ""), under=str(under or ""))
-        if self.api_caller.last_listing:
-            # The whole API's text, every parameter of every endpoint, for
-            # "text" and "find" (not a page fetched: no page budget used).
-            url, full = self.api_caller.last_listing
-            self.texts[url] = full
-            self.method.setdefault(url, API_REQUEST)
-        return self.whole(shown)
+    async def ask_api(self, action: dict, today: date) -> str:
+        """One request to the API Caller, its answer kept like a fetched page:
+        its text for "text" and "find", the tables in the kept items for "rows",
+        and what was shown for the quote check. Each of the API's replies is
+        kept whole too, as "api:<n>.R<k>"."""
+        from bot.research.agents import api_agent
 
-    async def api(self, client: httpx.AsyncClient, url: str, params: dict | None, all_pages: bool,
-                  allow_unlisted: bool, today: date) -> str:
-        """One API request, kept like a fetched page: its text for "text" and
-        "find", its tables for "rows", and what was shown for the quote check."""
-        url = str(url or "").strip()
-        if url.startswith("http") and not self._api_allowed(url):
-            return f"## api: {url}\nrefused: only {', '.join(sorted(self.hosts or []))} and their APIs may be read"
+        api = str(action.get("api") or "").strip()
+        find = str(action.get("find") or action.get("need") or "").strip()
+        docs = str(action.get("docs") or "").strip()
+        if not find:
+            return '## ask_api\nsay what you want from the API in "find"'
+        if not self._api_allowed(api, docs):
+            return f"## ask_api: {api or docs}\nrefused: only the APIs of {', '.join(sorted(self.hosts or []))} may be asked"
         if len(self.fetched) >= self.max_pages:
-            return f"## api: {url}\nrefused: the {self.max_pages}-page budget is spent"
-        reply = await self.api_caller.call(client, url, params if isinstance(params, dict) else {},
-                                           all_pages=bool(all_pages), allow_unlisted=bool(allow_unlisted))
-        if not reply.ok:
-            return self.whole(f"## api: {reply.display_url}\n{reply.error}")
-        display = reply.display_url
-        # The count and paging are part of the stored text, so a quote can
-        # hold them: "121 items" is the answer when a list is counted.
-        count_line = (f"API reply from {display}: {reply.items:,} items, {reply.pages} page(s); "
-                      + "; ".join(reply.notes) if reply.items is not None else
-                      f"API reply from {display}" + ("; " + "; ".join(reply.notes) if reply.notes else ""))
-        text = count_line + "\n" + reply.text
-        self.fetched.append(display)
+            return f"## ask_api: {api or docs}\nrefused: the {self.max_pages}-page budget is spent"
+        answer = await api_agent.ask(api_agent.ApiAsk(
+            api=api or docs, find=find, known=str(action.get("known") or ""), window=str(action.get("window") or ""),
+            docs=docs, title=self.title, resolution_criteria=self.resolution_criteria, asked_by=self.engine))
+        self.api_asks += 1
+        key = f"api:{self.api_asks}"
+        text = answer.report
+        if answer.replies:
+            text += "\nwhole replies: " + ", ".join(f"{key}.{r.rid}" for r in answer.replies)
+        for reply in answer.replies:
+            self.texts[f"{key}.{reply.rid}"] = reply.text
+            self.sources[f"{key}.{reply.rid}"] = reply.text
+            self.method[f"{key}.{reply.rid}"] = API_REQUEST
+        self.fetched.append(key)
         prefix = f"P{len(self.fetched)}"
-        self.method[display] = API_REQUEST
-        self.texts[display] = text
-        self.sources[display] = text
-        source_ledger.record_url_event(display, source_ledger.ROLE_SCRAPED, engine=self.engine,
-                                       ok=True, chars=len(text))
-        sources.record("agent_api", display, text,
-                       meta={"agent": self.engine, "items": reply.items, "pages": reply.pages},
-                       content_type="application/json")
-        tables = extract_tables(display, text, id_prefix=f"{prefix}.T")
+        self.method[key] = ENGINE_API_CALLER
+        self.texts[key] = text
+        self.sources[key] = text
+        sources.record("agent_api", f"{key} {answer.api}", text,
+                       meta={"agent": self.engine, "status": answer.status, "find": find, "turns": answer.turns},
+                       content_type="text/plain")
+        tables = extract_tables(key, text, id_prefix=f"{prefix}.T") if answer.found else []
         self.tables.update((t.id, t) for t in tables)
-        count = f"{reply.items:,} items" if reply.items is not None else "not a list"
-        lines = [f"## {prefix} {display} (API reply: {count}, {reply.pages} page(s), {len(text):,} chars; "
-                 f"\"text\" and \"find\" read all of it)",
-                 f"read by: {read_by(API_REQUEST)}"]
-        lines += [f"note: {note}" for note in reply.notes]
-        lines.append("reply: " + text[:2 * PREVIEW_CHARS])
+        lines = [f"## {prefix} {key} (API Caller, {answer.api}: {answer.status}; {len(text):,} chars)",
+                 f"read by: {read_by(ENGINE_API_CALLER)}", text]
         for t in tables:
             first = self.first_seen.setdefault(t.digest, t.id)
             lines.append(t.summary(today) if first == t.id else f"[{t.id}] {len(t.rows)} rows; same table as {first}")
         result = "\n".join(lines)
-        self.shown.setdefault(display, []).append(result)
+        self.shown.setdefault(key, []).append(result)
         return self.whole(result)
 
     def read_by(self, url: str) -> str:

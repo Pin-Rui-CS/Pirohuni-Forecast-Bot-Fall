@@ -1,26 +1,17 @@
 from __future__ import annotations
 
 from bot.scrapers.adapters.GoogleSheets import GoogleSheetsAdapter
-from bot.scrapers.adapters.GoogleTrends import GoogleTrendsAdapter
-from bot.scrapers.adapters.KeyedApi import KeyedApiAdapter
-from bot.scrapers.adapters.Metaculus import MetaculusAdapter
 from bot.scrapers.adapters.Pdf import PdfAdapter
 from bot.scrapers.adapters.SecEdgar import SecEdgarAdapter
 from bot.scrapers.adapters.base import UrlAdapter
-from bot.scrapers.adapters.Wikipedia import WikipediaAdapter
-from bot.scrapers.adapters.YahooQuotes import YahooQuotesAdapter
 
-
+# File readers only: formats the generic scrape rungs handle badly. APIs are
+# not adapters: every API request goes through the API Caller
+# (bot.research.agents.api_caller / api_agent), since 2026-12-18.
 ADAPTERS: list[UrlAdapter] = [
-    MetaculusAdapter(),
-    # Any other address on an API the bot holds a key for, or knows the spec of.
-    KeyedApiAdapter(),
-    GoogleTrendsAdapter(),
     GoogleSheetsAdapter(),
-    WikipediaAdapter(),
-    YahooQuotesAdapter(),
     SecEdgarAdapter(),
-    # Extension-based, so it goes after the host-specific adapters.
+    # Extension-based, so it goes after the host-specific readers.
     PdfAdapter(),
 ]
 

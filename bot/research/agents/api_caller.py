@@ -1,6 +1,9 @@
 """Read any web API: find its spec, list its endpoints, and make GET requests
-with the bot's keys. Shared by every research agent (bot.research.agents.
-page_tools: the "api_docs" and "api" actions) and the Public Data API agent.
+with the bot's keys. The ONE way the bot queries an API (user rule,
+2026-12-18): the API Caller agent (bot.research.agents.api_agent) asks through
+it for the research agents and the Fetcher, and the Measured Series step's
+Treasury / FRED requests go through it too. Kalshi, Polymarket and Manifold
+market research keep their own clients for now (user decision, 2026-12-18).
 
 Why (Q47206, 2026-12-16): the question needed the number of resolved questions
 in a Metaculus tournament. The Metaculus API answers it (/api/posts/ with
@@ -97,13 +100,24 @@ class KnownApi:
     # Paths that are the API when the host also serves the web site (Metaculus
     # pages and API share www.metaculus.com); empty = the whole host is the API.
     api_paths: tuple[str, ...] = ()
+    # What the API holds, in a line: the agents choose an API from these
+    # (they replaced the apiagent-kit's find_apis menu on 2026-12-18).
+    holds: str = ""
+    # Further documentation addresses (a second docs page, a dataset catalogue).
+    more_docs: tuple[str, ...] = ()
+    # The API requires a declared crawler name (SEC EDGAR): sent as the SEC
+    # reader sends it (bot.scrapers.adapters.SecEdgar.user_agent).
+    declared_agent: bool = False
 
     @property
     def base_origin(self) -> str:
         return self.origin or f"https://{self.host}"
 
 
-# Verified 2026-12-17: every spec_url loaded and parsed; see the module docstring.
+# The first eight were verified 2026-12-17 (every spec_url loaded and parsed;
+# see the module docstring). The rest are the apiagent-kit's APIs, moved here
+# when the kit was removed (2026-12-18); every docs and spec address answered
+# 200 that day. "holds" lines come from the kit's own descriptions.
 KNOWN_APIS: tuple[KnownApi, ...] = (
     KnownApi("Metaculus", "metaculus.com", ("metaculus.com",),
              spec_url="https://raw.githubusercontent.com/Metaculus/metaculus/main/docs/openapi.yml",
@@ -114,37 +128,154 @@ KNOWN_APIS: tuple[KnownApi, ...] = (
              key_format="Token {key}", origin="https://www.metaculus.com",
              api_paths=("/api/", "/api2/"),   # /api2/ is the older path, still served
              note="Requests go to https://www.metaculus.com. The spec lists the main endpoints only "
-                  "(no leaderboard endpoint). Lists come 20 to a page by default; use \"all_pages\" to count."),
+                  "(no leaderboard endpoint). Lists come 20 to a page by default; use \"all_pages\" to count. "
+                  "A community forecast is evidence of what forecasters believe, never of the world.",
+             holds="forecasting questions and tournaments: questions, their status, close and resolve dates, "
+                   "resolutions, community forecasts and forecaster counts; tournament question lists"),
     KnownApi("FRED (St. Louis Fed)", "api.stlouisfed.org", ("fred.stlouisfed.org", "stlouisfed.org"),
              docs="https://fred.stlouisfed.org/docs/api/fred/",
+             more_docs=("https://fred.stlouisfed.org/docs/api/fred/v2/",),
              key_env=("FRED_API_KEY",), key_query="api_key",
-             note="No machine-readable spec. Add file_type=json to every request."),
+             note="No machine-readable spec. Add file_type=json to every request.",
+             holds="US and international economic time series (CPI, unemployment, GDP, interest and Treasury "
+                   "rates, money supply, house prices, exchange rates, energy prices); series search, releases"),
     KnownApi("ClinicalTrials.gov", "clinicaltrials.gov", ("clinicaltrials.gov",),
              spec_url="https://clinicaltrials.gov/api/oas/v2", spec_source="served by the site itself",
              api_paths=("/api/",),
-             docs="https://clinicaltrials.gov/data-api/api"),
+             docs="https://clinicaltrials.gov/data-api/api",
+             holds="registered clinical trials: status, phase, sponsor, start and completion dates"),
     KnownApi("Kalshi", "api.elections.kalshi.com", ("kalshi.com",),
              spec_url="https://docs.kalshi.com/openapi.yaml", spec_source="served by Kalshi's docs site",
              docs="https://docs.kalshi.com/",
-             note="Market data endpoints need no key; account endpoints are not available to the bot."),
+             note="Market data endpoints need no key; account endpoints are not available to the bot.",
+             holds="prediction-market events and markets: prices, volumes, settlement sources and rules"),
     KnownApi("GitHub", "api.github.com", ("github.com",),
              spec_url=("https://raw.githubusercontent.com/github/rest-api-description/main/descriptions/"
                        "api.github.com/api.github.com.json"),
              spec_source="GitHub's published API description (repository copy)",
              repo=("github/rest-api-description", "descriptions/api.github.com/api.github.com.json"),
              docs="https://docs.github.com/en/rest",
-             note="Without a key GitHub allows 60 requests an hour."),
+             key_env=("GITHUB_TOKEN",), key_header="Authorization", key_format="Bearer {key}",
+             note="Without a key GitHub allows 60 requests an hour.",
+             holds="software repositories: releases and their dates, tags, commits, issues, stars"),
     KnownApi("Federal Register", "federalregister.gov", ("federalregister.gov",),
              spec_url="https://www.federalregister.gov/api/v1/documentation.json",
              spec_source="served by the site itself", origin="https://www.federalregister.gov",
              api_paths=("/api/",),
-             docs="https://www.federalregister.gov/developers/documentation/api/v1"),
+             docs="https://www.federalregister.gov/developers/documentation/api/v1",
+             holds="US federal rules, proposed rules, notices and executive orders, with publication dates"),
     KnownApi("FDIC BankFind", "api.fdic.gov", ("fdic.gov",),
              spec_url="https://api.fdic.gov/banks/docs/swagger.yaml", spec_source="served by the site itself",
-             docs="https://api.fdic.gov/banks/docs/"),
+             docs="https://api.fdic.gov/banks/docs/",
+             holds="US banks: failures (when, where, assets, deposits, resolution type), institutions, financials"),
     KnownApi("Launch Library 2", "ll.thespacedevs.com", ("thespacedevs.com",),
              spec_url="https://ll.thespacedevs.com/2.3.0/json", spec_source="served by the site itself",
-             docs="https://ll.thespacedevs.com/docs/"),
+             docs="https://ll.thespacedevs.com/docs/",
+             holds="rocket launches: scheduled and flown, provider, vehicle, mission, pad, outcome"),
+    KnownApi("Polymarket", "gamma-api.polymarket.com", ("polymarket.com",),
+             spec_url="https://docs.polymarket.com/api-spec/gamma-openapi.yaml",
+             spec_source="served by Polymarket's docs site", docs="https://docs.polymarket.com/",
+             note="A market price is evidence of what traders believe, never of the world.",
+             holds="prediction-market events and markets: prices, volume, close dates, resolution sources"),
+    KnownApi("U.S. Treasury Fiscal Data", "api.fiscaldata.treasury.gov", ("fiscaldata.treasury.gov",),
+             docs="https://fiscaldata.treasury.gov/api-documentation/",
+             more_docs=("https://api.fiscaldata.treasury.gov/services/dtg/metadata/",),
+             note="The second docs address is the catalogue of every dataset with its endpoints and fields "
+                  "(1.3 MB of JSON: search it with \"find\").",
+             holds="official US Treasury figures: debt to the penny, daily and monthly Treasury statements, "
+                   "receipts, outlays, deficit, interest rates, auctions, exchange rates"),
+    KnownApi("World Bank", "api.worldbank.org", ("data.worldbank.org",),
+             docs="https://datahelpdesk.worldbank.org/knowledgebase/articles/898581-api-basic-call-structures",
+             more_docs=("https://datahelpdesk.worldbank.org/knowledgebase/articles/898599-indicator-api-queries",),
+             note="Add format=json to every request.",
+             holds="international statistics by country: GDP, population, inflation, unemployment, life "
+                   "expectancy, emissions, trade, poverty -- hundreds of indicators, most back decades"),
+    KnownApi("arXiv", "export.arxiv.org", ("arxiv.org",),
+             docs="https://info.arxiv.org/help/api/user-manual.html",
+             note="Replies are Atom XML. A preprint is unrefereed.",
+             holds="preprints: titles, authors, abstracts, categories, submission dates; counts by category"),
+    KnownApi("GDELT DOC 2.0", "api.gdeltproject.org", ("gdeltproject.org",),
+             docs="https://blog.gdeltproject.org/gdelt-doc-2-0-api-debuts/",
+             note="Shows that news coverage exists and when it began; read the articles themselves for facts.",
+             holds="worldwide news coverage: articles matching a search, volume over time, first reports"),
+    KnownApi("SEC EDGAR", "data.sec.gov", ("sec.gov",),
+             docs="https://www.sec.gov/search-filings/edgar-application-programming-interfaces",
+             declared_agent=True,
+             holds="US company filings: submissions by company (8-K, 10-K, 10-Q, Form 4, S-1) with dates; "
+                   "XBRL financial facts by company and concept"),
+    KnownApi("Coinbase Exchange", "api.exchange.coinbase.com", ("coinbase.com",),
+             docs="https://docs.cdp.coinbase.com/_llms/api-reference/coinbase-exchange-api.md",
+             note="Market data endpoints (products, candles, ticker, stats, trades) need no key.",
+             holds="crypto prices as traded on Coinbase: candles (open, high, low, close, volume), ticker, stats"),
+    KnownApi("Iowa Environmental Mesonet", "mesonet.agron.iastate.edu", ("mesonet.agron.iastate.edu",),
+             spec_url="https://mesonet.agron.iastate.edu/api/1/openapi.json", spec_source="served by the site itself",
+             docs="https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py?help",
+             api_paths=("/api/", "/cgi-bin/request/", "/json/", "/geojson/"),
+             note="Airport observations (METAR) come from /cgi-bin/request/asos.py, described on the docs "
+                  "page, not in the spec; the spec covers the /api/1/ services.",
+             holds="observed weather at airports worldwide (temperature, wind, visibility, precipitation, "
+                   "cloud), plus Iowa and US climate and storm-report services"),
+    KnownApi("USGS Earthquakes", "earthquake.usgs.gov", ("earthquake.usgs.gov",),
+             docs="https://earthquake.usgs.gov/fdsnws/event/1/",
+             more_docs=("https://earthquake.usgs.gov/fdsnws/event/1/application.wadl",),
+             api_paths=("/fdsnws/", "/earthquakes/feed/"),
+             note="Add format=geojson for JSON.",
+             holds="earthquakes worldwide: magnitude, place, depth, time, tsunami flag, felt reports; counts"),
+    KnownApi("WHO Disease Outbreak News", "who.int", ("who.int",),
+             docs="https://www.who.int/api/news/diseaseoutbreaknews/sfhelp", origin="https://www.who.int",
+             api_paths=("/api/",),
+             holds="WHO Disease Outbreak News: outbreaks reported, when, where, with cases, deaths, assessment"),
+    KnownApi("openFDA", "api.fda.gov", ("open.fda.gov",),
+             docs="https://open.fda.gov/apis/",
+             holds="FDA recalls and enforcement (drug, device, food), adverse event reports, drug labels"),
+    KnownApi("Wikimedia Pageviews", "wikimedia.org", (),
+             docs="https://doc.wikimedia.org/generated-data-platform/aqs/analytics-api/reference/page-views.html",
+             api_paths=("/api/rest_v1/metrics/",),
+             holds="daily Wikipedia pageviews per article: public attention over time"),
+    KnownApi("Wikipedia", "wikipedia.org", ("wikipedia.org",),
+             docs="https://en.wikipedia.org/w/api.php",
+             api_paths=("/w/api.php", "/api/rest_v1/"),
+             note="Ask the article's own language wiki (https://<lang>.wikipedia.org/w/api.php). "
+                  "action=parse&page=TITLE&prop=wikitext&format=json gives an article's wikitext, tables included.",
+             holds="Wikipedia articles: full wikitext and tables (polling, results, trackers, lists), revisions"),
+    KnownApi("IMF PortWatch", "services9.arcgis.com", ("portwatch.imf.org",),
+             docs="https://services9.arcgis.com/weJ1QsnbMYJlCHdG/ArcGIS/rest/services?f=json",
+             api_paths=("/weJ1QsnbMYJlCHdG/",),
+             note="An ArcGIS service: each layer describes its fields at <layer>?f=json and is read with "
+                  "<layer>/query?where=...&outFields=*&f=json (1,000 records a request).",
+             holds="daily ship transits and trade volume through maritime chokepoints and ports"),
+    KnownApi("Yahoo Finance", "query1.finance.yahoo.com", ("finance.yahoo.com",),
+             note="No published documentation. Known endpoint: GET /v8/finance/chart/{SYMBOL}?range=1mo|3mo|"
+                  "6mo|1y|5y|max&interval=1d|1wk|1mo gives timestamps with open, high, low, close and volume.",
+             holds="stock, index, fund, currency and futures prices: daily history and the latest quote"),
+    KnownApi("SerpAPI Google Trends", "serpapi.com", ("trends.google.com",),
+             docs="https://serpapi.com/google-trends-api",
+             key_env=("SERPAPI_API_KEY",), key_query="api_key",
+             note="Request /search.json?engine=google_trends. Each request costs one SerpAPI search.",
+             holds="Google Trends search interest over time, by region, and related queries"),
+)
+
+# Data files the bot knows: plain files at fixed addresses, read with "fetch"
+# (no API, nothing to query). From the apiagent-kit, 2026-12-18.
+KNOWN_DATA_FILES: tuple[tuple[str, str, str], ...] = (
+    ("Cboe VIX history", "https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv",
+     "daily VIX index open, high, low, close back to 1990"),
+    ("CISA Known Exploited Vulnerabilities",
+     "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
+     "every CVE on CISA's KEV list with the date added, due date and ransomware use"),
+    ("CPC Oceanic Nino Index", "https://www.cpc.ncep.noaa.gov/data/indices/oni.ascii.txt",
+     "ONI by three-month window back to 1950 (relative ONI: .../RONI.ascii.txt)"),
+    ("CPC ENSO discussion",
+     "https://www.cpc.ncep.noaa.gov/products/analysis_monitoring/enso_advisory/ensodisc.shtml",
+     "NOAA's latest official El Nino / La Nina status and outlook"),
+    ("CPC global tropical hazards", "https://www.cpc.ncep.noaa.gov/products/precip/CWlink/ghazards/",
+     "weeks 2-3 tropical cyclone formation outlook"),
+    ("NHC active storms", "https://www.nhc.noaa.gov/CurrentStorms.json",
+     "tropical cyclones with active NHC advisories: name, class, winds, pressure, position"),
+    ("NHC tropical weather outlook (Atlantic)", "https://tgftp.nws.noaa.gov/data/raw/ab/abnt20.knhc.two.at.txt",
+     "areas watched and their 48-hour and 7-day formation chances (east Pacific: abpz20.knhc.two.ep.txt)"),
+    ("NHC HURDAT2 best tracks", "https://www.nhc.noaa.gov/data/hurdat/",
+     "every past Atlantic and NE Pacific storm's track and intensity (newest hurdat2-*.txt files)"),
 )
 
 PAGING_STYLES = {
@@ -184,6 +315,30 @@ def known_api_for(url_or_host: str) -> KnownApi | None:
         if _on(host, api.host) or any(_on(host, site) for site in api.sites):
             return api
     return None
+
+
+def site_api_for(url: str) -> KnownApi | None:
+    """The known API that serves the data of this web page's site (a page,
+    not a request to the API itself)."""
+    if not url.startswith(("http://", "https://")) or api_request_for(url) is not None:
+        return None
+    host = host_of(url)
+    return next((api for api in KNOWN_APIS if any(_on(host, site) for site in api.sites)), None)
+
+
+def find_known_api(name_or_address: str) -> KnownApi | None:
+    """A known API by its name ("FRED", "metaculus") or by an address on it."""
+    text = (name_or_address or "").strip()
+    if not text:
+        return None
+    lowered = text.lower()
+    for api in KNOWN_APIS:
+        if lowered == api.name.lower():
+            return api
+    for api in KNOWN_APIS:
+        if lowered in api.name.lower() or api.name.lower().split(" (")[0] in lowered:
+            return api
+    return known_api_for(text) if ("." in text or "//" in text) else None
 
 
 def api_request_for(url: str) -> KnownApi | None:
@@ -420,7 +575,12 @@ class ApiCaller:
         """One GET, redirects followed by hand: a key goes only to its own host."""
         current = url
         for _ in range(5):
-            headers = {"User-Agent": USER_AGENT, "Accept": "application/json, */*"}
+            agent = USER_AGENT
+            if key_api and key_api.declared_agent:
+                from bot.scrapers.adapters.SecEdgar import user_agent as declared
+
+                agent = declared()
+            headers = {"User-Agent": agent, "Accept": "application/json, */*"}
             target = current
             key = _key_for(key_api) if key_api and _on(host_of(current), key_api.host) else ""
             if key and key_api.key_header:
@@ -537,7 +697,8 @@ class ApiCaller:
 
     async def docs(self, client: httpx.AsyncClient, api: str, need: str = "", endpoint: str = "",
                    under: str = "") -> str:
-        """What an agent is shown for an "api_docs" action."""
+        """The spec's view of an API for the API Caller agent: where the spec
+        comes from, the endpoints best matching ``need``, and every endpoint."""
         api = (api or "").strip()
         if not api:
             return 'give "api": a site (metaculus.com), the API\'s docs page, or its spec address'
@@ -552,11 +713,7 @@ class ApiCaller:
                 head.append("note: " + known.note)
         spec, why = await self.spec_for(client, api)
         if spec is None:
-            head.append(f"No machine-readable spec found ({why}).")
-            if known and known.docs:
-                head.append(f"Read its documentation pages with \"fetch\" and \"text\": {known.docs}")
-            else:
-                head.append("Read the API's documentation pages with \"fetch\" and \"text\", then call it with \"api\".")
+            head.append(f"No machine-readable spec found ({why}); the API's documentation pages are the guide.")
             return "\n".join(head)
         head.append(f"spec: {spec.url} -- {spec.source}" + (f"; {spec.status}" if spec.status else ""))
         head.append(f"base address: {spec.base}  ({len(spec.endpoints)} GET endpoints)")
@@ -586,8 +743,8 @@ class ApiCaller:
             out.append(full)
         else:
             out.append(f"THE WHOLE API -- every GET endpoint ({len(spec.endpoints)}); each one's parameters are in "
-                       f'{listing_url} ({len(full):,} chars): read it with "text" or search it with "find", '
-                       'or ask for one with "endpoint":')
+                       f'{listing_url} ({len(full):,} chars): read it with {{"action": "read", "what": "{listing_url}"}} '
+                       '(add "find": "word" to search it), or ask for one endpoint with "docs" and "endpoint":')
             out += [f"  GET {e.path} -- {e.summary}" + (f" [paging: {', '.join(e.paging)}]" if e.paging else "")
                     for e in spec.endpoints]
         out.append(_DETAILS_HINT.format(api=api))
@@ -708,8 +865,8 @@ class ApiCaller:
         return notes
 
 
-_DETAILS_HINT = ('One endpoint\'s parameters: {{"action": "api_docs", "api": "{api}", "endpoint": "/path"}}; '
-                 'all endpoints under a path: "under": "/path". Then call it with {{"action": "api", "url": '
+_DETAILS_HINT = ('One endpoint\'s parameters: {{"action": "docs", "endpoint": "/path"}}; all endpoints under a '
+                 'path: {{"action": "docs", "under": "/path"}}. Then call it with {{"action": "call", "url": '
                  '"base address + path", "params": {{...}}}}.')
 
 

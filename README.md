@@ -32,12 +32,11 @@ bot/forecasters/binary.py       - binary prompt, parser, median + tiebreaker
 bot/forecasters/numeric.py      - numeric/discrete: mixtures, guardrails, CDF standardisation
 bot/forecasters/multiple_choice.py - multiple-choice prompt, parser, aggregation
 
-bot/research/apiagent/apiagent_bridge.py          - Python access to apiagent-kit's 24 public data APIs
-apiagent-kit/               - TypeScript library (Node >= 22.6) wrapping those APIs;
-                              cli.ts is the JSON shim the bridge drives
+bot/research/agents/api_caller.py - the known APIs (KNOWN_APIS) and the request code: specs, keys, paging
+bot/research/agents/api_agent.py  - the API Caller: the one way research queries an API
+bot/scrapers/fetch_check.py       - the Fetcher's model: is a scrape complete; should a site's API be asked
 
-bot/scrapers/adapters/                   - per-host extractors (Metaculus, Wikipedia, PDF, Google
-                              Sheets, Google Trends, Yahoo Quotes, Wayback)
+bot/scrapers/adapters/                   - file readers (PDF, Google Sheets, SEC filing files) and Wayback
 bot/scrapers/crawler/crawl.py           - headless-browser markdown fallback + scrape dedupe registry
 bot/scrapers/firecrawl_scrape.py      - shared Firecrawl single-page scraper with a per-question credit budget
 bot/run/artifacts.py                - per-question run folder writer
@@ -217,29 +216,17 @@ regexed out of the page's own JS bundles. Anything found is reduced at the point
 of retrieval (`bot/research/resolution/series_reduce.py`) to a ~2 KB table of levels, period means and
 empirical ahead-ratio quantiles. No LLM calls, no Firecrawl credits, no browser.
 
-## apiagent-kit
+## API Caller
 
-`apiagent-kit/` wraps 24 public data APIs (FRED, World Bank, CISA KEV, FDIC,
-USGS, Cboe VIX, Wikipedia pageviews, SEC EDGAR, Kalshi, Polymarket, Metaculus
-and others), each tagged with a provenance tier. 22 need no key; `fred` needs
-`FRED_API_KEY`, and `metaculus` reuses `METACULUS_TOKEN`.
-
-It is TypeScript, so `bot/research/apiagent/apiagent_bridge.py` runs `apiagent-kit/cli.ts` under Node
-for each call and reads JSON back. It never raises into the pipeline: a missing
-Node install, a timeout or an API error comes back as a result with
-`ok=False`.
-
-```python
-import apiagent_bridge as ab
-
-await ab.find_apis("How many CVEs will CISA add in August?")   # -> cisa_kev, ... (offline, free)
-await ab.call_api("cisa_kev", {"addedSince": "2026-08-01"})   # -> rows + an exact matched count
-```
-
-Results are capped at 25 rows; where it matters, the adapter's `note` carries
-figures computed over the full range (exact counts, period high/low).
-
-**Status:** the bridge works, but the research pipeline does not call it yet.
+Every API request goes through one path. A research agent (Source Explorer,
+History Builder, Specialist) or the Fetcher names an API and says what it
+wants ("ask_api"). Code finds the API's spec or documentation pages (no model);
+a SoCLaaS model then queries the API until it has the answer or sees the API
+cannot give it, and the items that answer are copied out of the API's replies
+by code. `KNOWN_APIS` in `bot/research/agents/api_caller.py` lists the 24 APIs
+the bot knows (FRED, Treasury Fiscal Data, World Bank, SEC EDGAR, Metaculus,
+Kalshi, Polymarket, USGS, ...); an unlisted API works when its documentation
+address is given. Reads only (GET).
 
 ## Forecast library
 
@@ -303,10 +290,7 @@ poetry install
 cp .env.example .env
 ```
 
-For apiagent-kit, install Node 22.6 or later, then `cd apiagent-kit && npm ci`.
-
-There is **one** `.env`, at the repository root. apiagent-kit inherits it from
-the Python process, so don't create `apiagent-kit/.env`. `.env.example`
+There is **one** `.env`, at the repository root. `.env.example`
 documents every variable the code reads; anything not listed below has a
 working default.
 
@@ -318,7 +302,8 @@ working default.
 | `OPENAI_API_KEY` | `LLM_ROUTING=openai` | LLM calls on the direct OpenAI API |
 | `SOCLAAS_API_KEY` | a Tier model on the SoC gateway | LLM calls on SoCLaaS |
 | `SERPAPI_API_KEY` / `TAVILY_API_KEY` / `FIRECRAWL_API_KEY` | recommended | Web search and scraping |
-| `FRED_API_KEY` | optional | apiagent-kit's FRED adapter |
+| `FRED_API_KEY` | optional | FRED through the API Caller |
+| `GITHUB_TOKEN` | optional | GitHub's API through the API Caller (1,000 requests an hour instead of 60) |
 | `TIER1_MODEL` / `TIER2_MODEL` | optional | Which models fill each role (see Choosing models) |
 | `LLM_ROUTING` | optional | Preset when the tier models are unset: `openrouter` (default) or `openai` |
 | `OPENROUTER_COST_HARD_LIMIT_USD` | optional | Per-question estimated-token limit; `0` tracks only |
@@ -349,8 +334,6 @@ Repository variables apply to **every** workflow, including the scheduled runs
 in `main.yaml` and `main_ec2.yml` (at :04, :24 and :44 past each hour). Setting
 `TIER1_MODEL` / `TIER2_MODEL` therefore switches the tournament runs too, not
 just a manual test.
-
-The workflows do not install Node yet, so apiagent-kit does not run in CI.
 
 ## Usage
 

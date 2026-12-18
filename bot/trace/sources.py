@@ -15,8 +15,7 @@ Routes (who calls ``record``):
               is text, JSON or XML (search results, AskNews articles, market and data
               APIs, Wayback lookups). Raw downloads made inside the two routes above
               are not saved twice (``recorded_elsewhere``).
-  api_agent   bot.research.apiagent: results of the Node API agent, which runs
-              outside httpx
+  agent_api   bot.research.agents.page_tools: each API Caller answer an agent asked for
 
 Guards: off when ``RECORD_SOURCES`` is "false"; each body is cut at
 ``SOURCE_BODY_MAX_CHARS``; once a run has saved ``SOURCE_RUN_MAX_MB`` of content,

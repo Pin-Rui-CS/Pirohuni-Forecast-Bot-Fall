@@ -947,7 +947,7 @@ async def _build_measured_series_section(
         logger.warning("Series discovery unavailable: %s", exc)
         return ""
 
-    # A documented API first (apiagent-kit): exact and complete where it
+    # A documented API first (known_series, through the API Caller): exact and complete where it
     # applies. The scraping ladder is the fallback for everything else.
     artifact = None
     for known_url in dict.fromkeys(known_series_urls or [primary_url]):

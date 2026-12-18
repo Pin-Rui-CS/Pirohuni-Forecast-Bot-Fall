@@ -302,7 +302,9 @@ def timeout_seconds(label: str = "") -> float:
 # "light" is each model's lightest rung (Qwen medium, DeepSeek low).
 # QWEN_START_EFFORT still overrides.
 # A key ending in "/" covers every label under it ("diagnostics/plan-items").
-DEFAULT_START_EFFORT: dict[str, str] = {"apiagent": soclaas_models.LIGHT,
+DEFAULT_START_EFFORT: dict[str, str] = {"api-caller": soclaas_models.LIGHT,
+                                        "fetch-check": soclaas_models.LIGHT,
+                                        "fetch-api": soclaas_models.LIGHT,
                                         "forecast-comment": soclaas_models.LIGHT,
                                         "diagnostics/": soclaas_models.LIGHT}
 

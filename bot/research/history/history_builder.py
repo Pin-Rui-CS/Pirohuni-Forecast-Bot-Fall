@@ -148,7 +148,9 @@ Reply with exactly ONE JSON object per turn, nothing else:
       Web search, up to {MAX_QUERIES_PER_SEARCH} queries per turn and {MAX_SEARCHES} in total. A query close to one this
       question already ran is not run again: you get that search's results, free. Search for the
       page that HOLDS the table (a statistics page, a list of past cases, a data file), not for
-      news about today's question.
+      news about today's question. When an API below holds the series or the list (economic
+      series, filings, launches, earthquakes, past questions...), ask it with "ask_api" first:
+      it gives the whole history at once, with each value exactly as the source publishes it.
       {_indent(query_settings.guide(), 6)}
 {actions_guide(MAX_PAGES)}
   {{"action": "same_field", "table": "A", "columns": {{"date": "date", "value": "..."}},
@@ -335,7 +337,8 @@ async def run(*, title: str, resolution_criteria: str = "", fine_print: str = ""
               evidence_plan: str = "", target_date: str = "", today: date | None = None) -> BuildResult:
     today = today or date.today()
     source_ledger.set_source_context("History Builder", "main pass")
-    pages = PageReader(None, engine=LABEL, max_pages=MAX_PAGES, max_paid_fetches=MAX_PAID_FETCHES)
+    pages = PageReader(None, engine=LABEL, max_pages=MAX_PAGES, max_paid_fetches=MAX_PAID_FETCHES,
+                       title=title, resolution_criteria=resolution_criteria)
     store = TableStore(pages.has_text, target_date)
     budget = search_service.SearchBudget(MAX_SEARCHES)
     system = _system_prompt(
@@ -423,13 +426,8 @@ async def drive(*, system: str, store: TableStore, pages: PageReader, budget: se
             return await pages.image(client, str(action.get("url") or ""), loop.int_arg(action, "page") or None,
                                      list(action.get("values") or []), str(action.get("read") or ""))
 
-        async def api_docs(action: dict) -> str:
-            return await pages.api_docs(client, action.get("api") or "", action.get("need") or "",
-                                        action.get("endpoint") or "", action.get("under") or "")
-
-        async def api(action: dict) -> str:
-            return await pages.api(client, action.get("url") or "", action.get("params"),
-                                   bool(action.get("all_pages")), bool(action.get("allow_unlisted")), today)
+        async def ask_api(action: dict) -> str:
+            return await pages.ask_api(action, today)
 
         async def add_rows(action: dict) -> str:
             return store.add_rows(action.get("table"), action.get("rows") or [])
@@ -523,7 +521,7 @@ async def drive(*, system: str, store: TableStore, pages: PageReader, budget: se
             opening="\n\n".join(parts),
             handlers={**{name: with_carried(handler) for name, handler in (
                           ("plan", plan), ("search", search), ("fetch", fetch), ("text", text),
-                          ("find", find), ("rows", rows), ("image", image), ("api_docs", api_docs), ("api", api),
+                          ("find", find), ("rows", rows), ("image", image), ("ask_api", ask_api),
                           ("same_field", same_field_action))},
                       "add_rows": add_rows, "count": count, "add_quotes": add_quotes,
                       **({"items": set_items} if track_items else {})},

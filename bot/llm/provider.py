@@ -976,7 +976,6 @@ QWEN_TESTED_RESEARCH_LABELS: Final[tuple[str, ...]] = (
     "resolution-scraper/wayback-history",
     "compiler/precompress",
     "compiler/research-brief",
-    "wikipedia-adapter-extract",
 )
 
 

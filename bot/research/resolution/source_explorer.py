@@ -177,7 +177,8 @@ async def explore(*, title: str, resolution_criteria: str, fine_print: str = "",
     system = _system_prompt(title=title, resolution_criteria=resolution_criteria, fine_print=fine_print,
                             artifact_check=artifact_check, start_urls=start_urls, hosts=hosts,
                             today=today.isoformat())
-    pages = PageReader(hosts, engine=LABEL, max_pages=MAX_PAGES, max_paid_fetches=MAX_PAID_FETCHES)
+    pages = PageReader(hosts, engine=LABEL, max_pages=MAX_PAGES, max_paid_fetches=MAX_PAID_FETCHES,
+                       title=title, resolution_criteria=resolution_criteria)
     async with httpx.AsyncClient(headers={"User-Agent": USER_AGENT}, timeout=30,
                                  follow_redirects=True) as client:
 
@@ -202,18 +203,13 @@ async def explore(*, title: str, resolution_criteria: str, fine_print: str = "",
             return await pages.image(client, str(action.get("url") or ""), loop.int_arg(action, "page") or None,
                                      list(action.get("values") or []), str(action.get("read") or ""))
 
-        async def api_docs(action: dict) -> str:
-            return await pages.api_docs(client, action.get("api") or "", action.get("need") or "",
-                                        action.get("endpoint") or "", action.get("under") or "")
-
-        async def api(action: dict) -> str:
-            return await pages.api(client, action.get("url") or "", action.get("params"),
-                                   bool(action.get("all_pages")), bool(action.get("allow_unlisted")), today)
+        async def ask_api(action: dict) -> str:
+            return await pages.ask_api(action, today)
 
         outcome = await loop.run(
             system=system,
             handlers={"fetch": fetch, "text": text, "source": source, "find": find, "rows": rows,
-                      "image": image, "api_docs": api_docs, "api": api},
+                      "image": image, "ask_api": ask_api},
             label=LABEL, trace_stage="explore", trace_name="source explorer",
             max_turns=MAX_TURNS, wall_seconds=WALL_SECONDS,
             meta=lambda: {"pages_fetched": len(pages.fetched)})

@@ -9,9 +9,6 @@ import time
 from dataclasses import dataclass, field
 
 from bot.config import (
-    APIAGENT_MAX_STEPS,
-    APIAGENT_TIMEOUT_SECONDS,
-    ENABLE_APIAGENT_RESEARCH,
     ENABLE_ASKNEWS_RESEARCH,
     ENABLE_PREDICTION_MARKET_RESEARCH,
     ENABLE_RESOLUTION_SOURCE_RESEARCH,
@@ -222,31 +219,6 @@ async def run_research(
         run_provider, summary_ready, resolution_task, search_ready, title=title,
         resolution_criteria=resolution_criteria, fine_print=fine_print, background=background)
 
-    # The API agent is independent of every other provider: question fields
-    # in, public-data findings out. It starts now and is collected just before
-    # the artifact check, so both the check and the brief see its data.
-    async def apiagent_call() -> str | None:
-        from bot.research.apiagent.apiagent_research import run_apiagent_research
-
-        source_ledger.set_source_context("API Agent", "main pass")
-        return await asyncio.wait_for(
-            run_apiagent_research(
-                title=title,
-                resolution_criteria=resolution_criteria,
-                background=background,
-                fine_print=fine_print,
-                target_date=target_date,
-                max_steps=APIAGENT_MAX_STEPS,
-            ),
-            APIAGENT_TIMEOUT_SECONDS,
-        )
-
-    apiagent_task = (
-        asyncio.create_task(run_provider("Public Data APIs", apiagent_call))
-        if ENABLE_APIAGENT_RESEARCH
-        else None
-    )
-
     if ENABLE_ASKNEWS_RESEARCH:
         asknews_result = await run_provider("AskNews", asknews_call)
     else:
@@ -377,8 +349,6 @@ async def run_research(
         results.append(chosen_search_result)
     results.extend(other_results)
     results.append(asknews_result)
-    if apiagent_task is not None:
-        results.append(await apiagent_task)
     # Collected before the artifact check, so the check judges the data the
     # explorer read instead of calling it missing and retrying for it.
     early_explorer_result = await early_explorer_task if early_explorer_task is not None else None

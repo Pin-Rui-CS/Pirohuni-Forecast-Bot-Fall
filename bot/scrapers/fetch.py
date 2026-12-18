@@ -5,9 +5,19 @@ and the resolution page -- the one page that holds the answer -- got the
 weaker one: two of the six adapters, no render-wait rung and no thin-content
 check, so a login wall counted as success. Both now take the same ladder:
 
-    run cache -> site adapter (or the PDF reader, when the server says PDF)
-    -> Firecrawl -> Crawl4AI -> Firecrawl render-wait -> Wayback snapshot
-    -> best thin attempt, banner-marked
+    run cache -> file reader (PDF, Google Sheets, SEC filing files; or the PDF
+    reader when the server says PDF) -> API step -> Firecrawl -> Crawl4AI
+    -> Firecrawl render-wait -> Wayback snapshot -> best thin attempt,
+    banner-marked
+
+API step (2026-12-18, one way to query an API): an address that is a request
+to a known API is read with the bot's key; a page on a site whose API the bot
+knows goes to the Fetcher's model, which decides whether the API could hold
+the page's information and what to ask, and the API Caller asks it.
+
+Each scraped rung's text passes the free code check (scrape_adequacy) and
+then the Fetcher's model check (bot.scrapers.fetch_check): incomplete text
+sends the ladder on to the next rung. Neither ever edits a scrape.
 
 ``FetchPolicy`` holds only what legitimately differs by caller (Firecrawl
 priority, cache freshness, timeouts). The caller records the fetch in its own
@@ -249,6 +259,66 @@ async def _served_pdf(url: str, engines_tried: list[str], errors: list[str]) -> 
     return FetchedPage(url, True, "adapter:pdf", content=result.content)
 
 
+ENGINE_API = "api"
+ENGINE_API_CALLER = "api-caller"
+_GONE = (404, 410)
+
+
+async def _api_step(url: str, query: str, engines_tried: list[str], errors: list[str]) -> FetchedPage | None:
+    """The page from a known API, or None to go on with the scrape rungs.
+
+    A request to a known API is read with the bot's key; a 404 / 410 from the
+    API ends the fetch (no paid rung for an address the API says is not
+    there). A page on a site with a known API is offered to the Fetcher's
+    model, which may hand the API Caller a request; "found" or "partly found"
+    is the page, anything else falls through to the scrape."""
+    from bot.research.agents.api_caller import api_request_for, fetch_api_address, site_api_for
+    from bot.scrapers import fetch_check
+    from bot.scrapers.crawler.crawl import record_scrape_content
+
+    if api_request_for(url) is not None:
+        try:
+            status, text, _kind = await fetch_api_address(url)
+        except HardLimitExceededError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the scrape rungs follow
+            engines_tried.append(ENGINE_API)
+            errors.append(f"{ENGINE_API}: {type(exc).__name__}: {exc}")
+            return None
+        if status in _GONE:
+            return FetchedPage(url, False, ENGINE_API, error=f"HTTP {status} from the API")
+        if 200 <= status < 300 and text.strip():
+            record_scrape_content(url, text)
+            return FetchedPage(url, True, ENGINE_API, content=text)
+        engines_tried.append(ENGINE_API)
+        errors.append(f"{ENGINE_API}: HTTP {status}")
+        return None
+    api = site_api_for(url)
+    if api is None:
+        return None
+    find = await fetch_check.api_request(url, api.name, api.holds, query)
+    if not find:
+        return None
+    from bot.research.agents import api_agent
+
+    try:
+        answer = await api_agent.ask(api_agent.ApiAsk(api=api.name, find=f"{find} (page: {url})",
+                                                      asked_by="fetcher"))
+    except HardLimitExceededError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - the scrape rungs follow
+        engines_tried.append(ENGINE_API_CALLER)
+        errors.append(f"{ENGINE_API_CALLER}: {type(exc).__name__}: {exc}")
+        return None
+    if not answer.found:
+        engines_tried.append(ENGINE_API_CALLER)
+        errors.append(f"{ENGINE_API_CALLER}: {answer.status}")
+        return None
+    content = f"Page: {url}\n(served by the {api.name} API, not the page itself)\n\n{answer.report}"
+    record_scrape_content(url, content)
+    return FetchedPage(url, True, ENGINE_API_CALLER, content=content)
+
+
 async def _fetch_page(url: str, policy: FetchPolicy, *, query: str = "") -> FetchedPage:
     from dataclasses import replace
 
@@ -287,12 +357,17 @@ async def _fetch_page(url: str, policy: FetchPolicy, *, query: str = "") -> Fetc
     def with_html(page: FetchedPage) -> FetchedPage:
         return replace(page, raw_html=best["html"]) if best["html"] and policy.raw_html else page
 
-    def accept(content: str, engine: str, html: str = "") -> FetchedPage | None:
-        """The page if this rung's text is adequate; else note it as thin."""
+    async def accept(content: str, engine: str, html: str = "") -> FetchedPage | None:
+        """The page if this rung's text passes the code check and the
+        Fetcher's model check; else note it as thin."""
+        from bot.scrapers import fetch_check
+
         if len(html) > len(best["html"]):
             best["html"] = html
         record_scrape_content(url, content)
         adequate, reason = scrape_adequacy(content)
+        if adequate:
+            adequate, reason = await fetch_check.check(url, content)
         if adequate:
             return with_html(FetchedPage(url, True, engine, content=content))
         engines_tried.append(engine)
@@ -301,13 +376,10 @@ async def _fetch_page(url: str, policy: FetchPolicy, *, query: str = "") -> Fetc
         errors.append(f"{engine}: returned {reason}")
         return None
 
-    # 1. Site adapter: reads the page through the site's own API or file
-    # format. When it errors or returns nothing, the URL falls through to the
-    # generic rungs instead of being lost for the run (Firecrawl renders PDFs;
-    # Wikipedia, Metaculus and Sheets pages are plain HTML). A short but
-    # non-empty adapter result is kept: adapters return compact structured
-    # data (a quote, a question, a Trends table) that is often under the thin
-    # floor and still the answer.
+    # 1. File reader: reads a file format the generic rungs handle badly (PDF,
+    # Google Sheets, SEC filing files). When it errors or returns nothing, the
+    # URL falls through to the generic rungs instead of being lost for the
+    # run. A short but non-empty result is kept: it is the file's own text.
     adapter = None
     try:
         from bot.scrapers.adapters import find_adapter
@@ -338,6 +410,10 @@ async def _fetch_page(url: str, policy: FetchPolicy, *, query: str = "") -> Fetc
         # 135 of the question's 25 credits). For any other page only the
         # headers are read.
         page = await _served_pdf(url, engines_tried, errors)
+        if page is not None:
+            return page
+        # 1b. API step.
+        page = await _api_step(url, query, engines_tried, errors)
         if page is not None:
             return page
 
@@ -374,7 +450,7 @@ async def _fetch_page(url: str, policy: FetchPolicy, *, query: str = "") -> Fetc
             errors.append(f"{engine}: {type(exc).__name__}: {exc}")
             logger.warning("%s failed for %s: %s: %s", engine, url, type(exc).__name__, exc)
             return None
-        return accept(content, engine, html)
+        return await accept(content, engine, html)
 
     # 2. Firecrawl first (main-content markdown, JS/PDF rendering, bot-wall
     # bypass). The shared per-question credit budget in scrapers.firecrawl_scrape
@@ -389,7 +465,7 @@ async def _fetch_page(url: str, policy: FetchPolicy, *, query: str = "") -> Fetc
     try:
         crawl_kwargs = {"timeout": policy.crawl_timeout} if policy.crawl_timeout else {}
         content, html = await basic_crawl_page(url, **crawl_kwargs)
-        page = accept(content, source_ledger.ENGINE_CRAWL4AI_BASIC, html)
+        page = await accept(content, source_ledger.ENGINE_CRAWL4AI_BASIC, html)
         if page is not None:
             return page
     except HardLimitExceededError:
@@ -421,7 +497,7 @@ async def _fetch_page(url: str, policy: FetchPolicy, *, query: str = "") -> Fetc
         logger.warning("Wayback snapshot fallback failed for %s: %s", url, exc)
         snapshot_text = ""
     if snapshot_text.strip():
-        page = accept(snapshot_text, ENGINE_WAYBACK)
+        page = await accept(snapshot_text, ENGINE_WAYBACK)
         if page is not None:
             return page
 
