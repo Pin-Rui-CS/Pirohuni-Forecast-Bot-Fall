@@ -238,12 +238,15 @@ jobs:
             *) echo "Unknown raw_research_forecaster: $RAW_FORECASTER" >&2; exit 1 ;;
           esac
           export FORECASTER_MODELS="$(IFS=,; echo "${MODELS[*]}")"
-          # GPT-6 Astra left the ensemble on 2026-10-16 but stays as the binary
-          # tiebreaker, and as the stand-in for any brief run that fails
-          # (forecasters.base: FORECASTER_BACKUP_MODEL). Gemini 4 Argon, which took
-          # its place, was removed 2026-11-03: the OpenRouter BYOK Google key is on
-          # Google's free tier with a limit of 0, so every Argon run fell back to Astra.
-          export FORECASTER_TIEBREAKER_MODEL="openai/gpt-6-astra"
+          # GPT-6 Astra left the ensemble on 2026-10-16 and stays as the stand-in
+          # for any brief run that fails (forecasters.base: FORECASTER_BACKUP_MODEL).
+          # Gemini 4 Argon, which took its place, was removed 2026-11-03: the
+          # OpenRouter BYOK Google key is on Google's free tier with a limit of 0.
+          # Binary tiebreaker: Fable 5.2 since 2026-12-21. Astra as tiebreaker scored
+          # no better than the weighted mean on 12 resolved questions (Brier 0.208 vs
+          # 0.191) and answered exactly 65% on the last three; Fable beat Opus in the
+          # shadow trial (binary Brier 0.165 vs 0.170, numeric clearly).
+          export FORECASTER_TIEBREAKER_MODEL="anthropic/claude-fable-5.2"
           # Opus gets half the ensemble average; the other runs split the rest
           # (forecasters.base.run_weights; chosen 2026-11-03 from 105 resolved questions).
           export FORECASTER_WEIGHTS="anthropic/claude-opus-5.5=0.5"

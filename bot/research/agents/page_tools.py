@@ -944,8 +944,10 @@ class PageReader:
             first = self.first_seen.setdefault(t.digest, t.id)
             lines.append(t.summary(today) if first == t.id else f"[{t.id}] {len(t.rows)} rows; same table as {first}")
         result = "\n".join(lines)
+        # What a quote may be checked against: never the model's note.
         self.shown.setdefault(key, []).append(result)
-        return self.whole(result)
+        note = answer.note_line()
+        return f"{note}\n{self.whole(result)}" if note else self.whole(result)
 
     def read_by(self, url: str) -> str:
         """How a page this run read was fetched, in words (see read_by)."""

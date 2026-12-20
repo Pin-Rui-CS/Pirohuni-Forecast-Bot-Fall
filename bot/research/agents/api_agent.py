@@ -94,16 +94,34 @@ class StoredReply:
 
 @dataclass
 class ApiAnswer:
+    """``report`` holds only what came from the API (and the bot's own lines
+    about the requests): it is the text a quote may be taken from. ``note`` is
+    the model's own one-line summary, kept apart: on Q47206 (2026-12-18) the
+    resolved count, 125, was only in the note -- the model had kept the wrong
+    reply -- and a Specialist quoted the note as if it came from the API."""
+
     status: str
     report: str
     api: str = ""
     replies: list[StoredReply] = field(default_factory=list)
     turns: int = 0
     stopped: str = ""
+    note: str = ""
+    # Numbers the note names that no kept item shows.
+    unbacked: list[str] = field(default_factory=list)
 
     @property
     def found(self) -> bool:
         return self.status in ("found", "partly found")
+
+    def note_line(self) -> str:
+        """The note as it is shown, labelled as the model's words."""
+        if not self.note:
+            return ""
+        line = f"The API Caller model's summary (its own words, not from the API; do not quote it): {self.note}"
+        if self.unbacked:
+            line += f" [WARNING: no kept API item shows {', '.join(self.unbacked)}]"
+        return line
 
 
 def api_list() -> str:
@@ -142,6 +160,58 @@ def _same_org(a: str, b: str) -> bool:
     """Whether two hosts belong to one site (docs.example.org and
     api.example.org): their last two labels agree."""
     return host_of(a).split(".")[-2:] == host_of(b).split(".")[-2:]
+
+
+_NUMBER = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?")
+
+
+def _numbers(text: str) -> list[str]:
+    """Numbers of two or more digits in ``text``, without thousands commas."""
+    found = []
+    for match in _NUMBER.findall(text or ""):
+        number = match.replace(",", "").rstrip(".")
+        if len(number.replace(".", "")) >= 2 and number not in found:
+            found.append(number)
+    return found
+
+
+def unbacked_numbers(note: str, evidence: str) -> list[str]:
+    """The numbers a note names that the evidence does not hold (thousands
+    commas ignored; a decimal may be the start of a longer one in the reply)."""
+    plain = (evidence or "").replace(",", "")
+    return [n for n in _numbers(note) if not re.search(rf"(?<![\d.]){re.escape(n)}(?![\d])"
+                                                       if "." not in n else rf"(?<![\d.]){re.escape(n)}", plain)]
+
+
+def _head(reply: StoredReply) -> str:
+    """A reply's first line: the bot's count of its items and pages."""
+    return reply.text.split("\n", 1)[0]
+
+
+def _kept(run, final: dict) -> list[tuple[StoredReply, str, int | None]]:
+    """The items the final action keeps, copied out of the stored replies.
+    A selection keeps its reply's count line too (Q47206, 2026-12-18: the
+    model kept one item of each reply for the tournament's dates, and the
+    replies' counts, 274 and 125, were the answer)."""
+    out = []
+    for keep in final.get("keep") or []:
+        if not isinstance(keep, dict):
+            continue
+        reply = next((r for r in run.replies if r.rid.lower() == str(keep.get("reply") or "").lower()), None)
+        if reply is not None:
+            text, count = _select(reply, keep.get("items"))
+            if text is not reply.text:
+                text = _head(reply) + "\n" + text
+            out.append((reply, text, count))
+    return out
+
+
+def _evidence(run, kept) -> str:
+    """What a note's numbers may come from: the kept items, their counts, and
+    the request itself (ids, dates and slugs the caller gave)."""
+    ask = run.ask
+    return "\n".join([text + (f" {count}" if count is not None else "") for _, text, count in kept]
+                     + [ask.find, ask.known, ask.window])
 
 
 def _select(reply: StoredReply, items) -> tuple[str, int | None]:
@@ -383,6 +453,12 @@ async def ask(request: ApiAsk) -> ApiAnswer:
             if status != "not available" and not action.get("keep"):
                 return ('Say which replies hold the answer: "keep": [{"reply": "R1", "items": "all"}] '
                         "(or item positions, or a \"where\" filter).")
+            if status != "not available":
+                missing = unbacked_numbers(str(action.get("note") or ""), _evidence(run, _kept(run, action)))
+                if missing:
+                    return (f"Your note names {', '.join(missing)}, but no reply you keep shows it. The caller "
+                            "gets only the kept replies' own text, never your note as evidence: keep the reply "
+                            "that shows each number (its count line counts), or take the number out of the note.")
             return ""
 
         outcome = await loop.run(
@@ -404,24 +480,15 @@ def _answer(run: _Run, outcome: loop.Outcome) -> ApiAnswer:
              f"asked: {request.find}" + (f" (known: {request.known})" if request.known else "")
              + (f" (window: {request.window})" if request.window else "")]
     note = " ".join(str(final.get("note") or "").split())
-    if note:
-        lines.append(f"note: {note}")
     if outcome.final is None:
         lines.append(f"stopped before an answer: {outcome.stopped or 'no final reply'}")
-    kept_any = False
-    for keep in final.get("keep") or []:
-        if not isinstance(keep, dict):
-            continue
-        reply = next((r for r in run.replies if r.rid.lower() == str(keep.get("reply") or "").lower()), None)
-        if reply is None:
-            continue
-        text, count = _select(reply, keep.get("items"))
-        kept_any = True
+    kept = _kept(run, final)
+    for reply, text, count in kept:
         lines.append(f"\n### Kept from {reply.rid} ({reply.request})"
                      + (f": {count:,} item(s), copied from the API's reply" if count is not None else
                         ", copied from the API's reply"))
         lines.append(text)
-    if status != "not available" and not kept_any:
+    if status != "not available" and not kept:
         status = "not available"
         lines[0] = f"## API Caller: {run.name} -- {status}"
         lines.append("(no reply was kept)")
@@ -430,8 +497,9 @@ def _answer(run: _Run, outcome: loop.Outcome) -> ApiAnswer:
         lines.append("\nrequests that worked: " + "; ".join(f"{r.rid} {r.request}" for r in worked))
     if run.failed:
         lines.append("requests that failed: " + "; ".join(run.failed))
+    unbacked = unbacked_numbers(note, _evidence(run, kept)) if note and kept else []
     return ApiAnswer(status, "\n".join(lines), api=run.name, replies=run.replies, turns=outcome.turns,
-                     stopped=outcome.stopped)
+                     stopped=outcome.stopped, note=note, unbacked=unbacked)
 
 
 def address_of(url: str) -> str:

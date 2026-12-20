@@ -183,7 +183,8 @@ jobs:
             export NUMERIC_FORECASTER_MODELS="anthropic/claude-fable-5.2,anthropic/claude-opus-5.5"
             export NUMERIC_FORECASTER_WEIGHTS="anthropic/claude-fable-5.2=0.5"
           fi
-          export FORECASTER_TIEBREAKER_MODEL="${MODELS[0]}"
+          # Binary tiebreaker: Fable 5.2, as in the scheduled runs (2026-12-21).
+          export FORECASTER_TIEBREAKER_MODEL="anthropic/claude-fable-5.2"
           if [ -n "$RAW_MODEL" ]; then
             export HETEROGENEOUS_RUN_ENABLED=true HETEROGENEOUS_RUN_MODEL="$RAW_MODEL"
             export NUM_RUNS=$(( ${#MODELS[@]} + 1 ))
