@@ -1,103 +1,40 @@
 # Pirohuni Forecast Bot Fall
 
-It fetches open tournament questions, researches each one, asks an ensemble of LLMs for forecasts, aggregates the runs, saves every intermediate output locally, and optionally submits forecasts plus private rationale comments to Metaculus.
+The bot researches open Metaculus questions, combines forecasts from several
+models and saves the evidence and predictions for later analysis. By default,
+it submits predictions and private comments. Use `--no-submit` for a dry run.
 
-## Current project structure
+## Architecture
 
-```text
-bot/run/forecasting_bot.py          - CLI entry point, arg parsing, startup validation
-bot/run/orchestrator.py             - per-question flow: research -> forecast -> artifacts -> submit
-bot/config.py                   - env vars, constants, tournament aliases, ensemble pool
-bot/llm/provider.py             - every endpoint the bot can reach (OpenRouter, OpenAI, SoCLaaS):
-                              the route table, request shaping, rate gates, pricing, preflight
-bot/llm/client.py               - shared async LLM client, retries, truncation detection, transcripts
-bot/llm/cost_manager.py    - per-call token / cost / quota ledger and hard-limit enforcement
-bot/run/metaculus_client.py         - Metaculus API: list posts, fetch details, submit, comment
+**[Read the architecture guide](ARCHITECTURE.md)** for diagrams, workflow
+defaults, failure handling and instructions for tracing a forecast.
 
-bot/research/pipeline.py        - the six-stage research pipeline (see Research below)
-bot/research/news/asknews_research.py / asknews_filter.py - news retrieval, then relevance filter
-bot/research/search/serp_research.py   - SerpAPI search + the shared scrape/extract cycle engine
-bot/research/search/tavily_research.py / firecrawl_research.py
-bot/research/markets/kalshi_research.py / manifold_research.py / polymarket_research.py
-bot/research/evidence_plan.py   - decides what evidence the question actually needs
-bot/research/search/query_maker.py              - search-query generation
-bot/research/resolution/resolution_criteria_scraper.py - scrapes URLs found in the question's own text
-bot/research/resolution/series_gate.py              - deterministic parser: is this payload a historical series?
-bot/research/resolution/series_discovery.py         - free ladder to find the data behind a JS-rendered page
-bot/research/resolution/series_reduce.py            - reduce a retrieved series to a ~2KB forecast-ready table
-bot/brief/compiler.py                 - distills all provider output into one evidence brief
-
-bot/forecasters/base.py         - ensemble runner, repair retry, heterogeneous run
-bot/forecasters/binary.py       - binary prompt, parser, median + tiebreaker
-bot/forecasters/numeric.py      - numeric/discrete: mixtures, guardrails, CDF standardisation
-bot/forecasters/multiple_choice.py - multiple-choice prompt, parser, aggregation
-
-bot/research/agents/api_caller.py - the known APIs (KNOWN_APIS) and the request code: specs, keys, paging
-bot/research/agents/api_agent.py  - the API Caller: the one way research queries an API
-bot/scrapers/fetch_check.py       - the Fetcher's model: is a scrape complete; should a site's API be asked
-
-bot/scrapers/adapters/                   - file readers (PDF, Google Sheets, SEC filing files) and Wayback
-bot/scrapers/crawler/crawl.py           - headless-browser markdown fallback + scrape dedupe registry
-bot/scrapers/firecrawl_scrape.py      - shared Firecrawl single-page scraper with a per-question credit budget
-bot/run/artifacts.py                - per-question run folder writer
-bot/run/provenance.py               - stamps each forecast.json with run id, commit, models, schema version
-bot/trace/source_ledger.py            - URL event ledger behind audit.md
-bot/trace/research_trace.py           - step-by-step research trace behind evolution.md
-bot/trace/run_logging.py / bot/utils.py   - logging setup, shared helpers
-
-tests/                      - offline tests: request shaping, library publishing, outcome scoring
-eval_tools/                 - offline dry-run, replay, compile-replay, scoring
-eval_tools/publish_runs.py / score_outcomes.py / supabase_rest.py - the forecast library
-db/migrations/              - the forecast library's database schema
-SOCLAAS.md                  - reference for the NUS SoC LLM gateway
-```
-
-## Runtime flow
-
-1. Parse CLI args and validate the configuration. `llm_provider.preflight()`
-   fails the run before the first question if any model has no route, any
-   endpoint it can reach is missing its key, or a fallback points back at the
-   endpoint it is meant to replace.
-2. Build a list of `(question_id, post_id)` pairs from either example questions or tournament questions.
-3. For each question:
-   - Fetch post details from Metaculus.
-   - Skip if `SKIP_PREVIOUSLY_FORECASTED_QUESTIONS` is enabled and a prior forecast exists.
-   - Run the research pipeline, then compile it into one evidence brief.
-   - Run the forecast `--num-runs` times across the model ensemble. With the
-     heterogeneous run enabled, the **last** run reads the raw (uncompiled)
-     research instead of the brief, so one ensemble member can still catch
-     evidence the compile step dropped.
-   - Aggregate the runs:
-     - binary: median probability - unless the runs disagree by 30 points or
-       more, which triggers one tiebreaker call that sees every rationale
-     - numeric/discrete: PMF-space mean for count questions, quantile
-       (horizontal) averaging otherwise, then Metaculus CDF standardisation
-     - multiple choice: mean probability per option
-   - Write the run folder (see Artifacts below).
-   - Submit forecast and private comment unless `--no-submit` is set.
-
-A forecaster may **abstain**: if no numeric run survives the guardrails the
-forecast is `None` and nothing is submitted. Binary and multiple choice instead
-fall back to 0.5 / uniform, which *are* submitted.
-
-Any per-question failure is reported and then causes the process to exit with a nonzero status.
+| Stage | Start here | What it does |
+| --- | --- | --- |
+| Select questions | [CLI](bot/run/forecasting_bot.py) and [orchestrator](bot/run/orchestrator.py) | Validate settings, prioritize tournaments and deadlines, skip prior forecasts and retry eligible failures. |
+| Gather evidence | [Research pipeline](bot/research/pipeline.py) | Coordinate news, resolution sources, web search, markets, historical tables and targeted follow-up. |
+| Read sources | [Fetcher](bot/scrapers/fetch.py) and [API Caller](bot/research/agents/api_agent.py) | Retrieve pages, files and selected records from API replies. |
+| Prepare inputs | [Compiler](bot/brief/compiler.py) | Create a brief with checked quotes. An optional ensemble member gets the uncompiled provider sections. |
+| Forecast | [Ensemble runner](bot/forecasters/base.py) | Validate responses, repair or replace failed runs and apply [type-specific aggregation](ARCHITECTURE.md#ensemble-and-aggregation). |
+| Record and submit | [Artifacts](bot/run/artifacts.py) and [Metaculus client](bot/run/metaculus_client.py) | Save the question record before posting the forecast and optional private comment. |
+| Evaluate | [Scoring](eval_tools/score_outcomes.py), [diagnostics](diagnostics/) and [fact audits](fact_audit/) | Score resolved forecasts and trace evidence through stored runs. |
 
 ## Choosing models
 
-Every LLM call names a **role**, not a vendor: `anthropic/claude-opus-5.5` means
-"the strong model" (compiler, forecaster, tiebreaker) and
-`anthropic/claude-sonnet-5` means "the utility model" (every research call).
-Two variables decide which concrete model fills each role:
+The CLI supports role overrides through `TIER1_MODEL` and `TIER2_MODEL`.
+The [external cron workflow](.github/workflows/external-cron-forecast.yaml)
+chooses research and forecast models separately. See the
+[workflow lineup](ARCHITECTURE.md#ensemble-and-aggregation) for its defaults.
+
+For example, these local settings select Astra and Qwen.
 
 ```bash
-TIER1_MODEL=openai/gpt-6-astra      # compiler, forecaster, tiebreaker
-TIER2_MODEL=qwen3.8:27b             # every research and utility call
+TIER1_MODEL=openai/gpt-6-astra
+TIER2_MODEL=qwen3.8:27b
 ```
 
-The endpoint follows the model: an id in the SoC gateway's `family:size` form
-goes to SoCLaaS, anything else to OpenRouter. Setting `TIER2_MODEL` also sets
-the ensemble to one model of each tier, with the raw-research run on the Tier 2
-model, so the pairing above forecasts as:
+With three runs, the default raw view enabled and no explicit pool overrides,
+the CLI assigns the following inputs.
 
 | Run | Model | Endpoint | Reads |
 |---|---|---|---|
@@ -105,39 +42,20 @@ model, so the pairing above forecasts as:
 | 2 | `qwen3.8:27b` | SoCLaaS | compiled brief |
 | 3 | `qwen3.8:27b` | SoCLaaS | raw research |
 
-The ensemble only takes that shape at `--num-runs 3`; with one run, only the
-Tier 1 model forecasts.
-
-Leave both unset and `LLM_ROUTING` picks a preset instead: `openrouter`
-(default: Opus 5.5 and GPT-6.1 Sol on OpenRouter) or `openai` (GPT-5.6 on the
-direct OpenAI API). `LLM_PROVIDER` is still accepted as the old name for
-`LLM_ROUTING`. `FORECASTER_MODELS` and `HETEROGENEOUS_RUN_MODEL` override the
-ensemble when you want something unusual.
-
-What is **not** configurable is how a request is shaped. Whether a model
-accepts `temperature`, needs extra room for hidden reasoning under
-`max_tokens`, understands `cache_control` breakpoints, or reports its own cost
-are facts about a model and endpoint, so they live in `bot/llm/provider.py` rather
-than in config. Getting one wrong costs money or returns an empty completion.
+With one run, only the first brief model forecasts. Leaving both tiers unset
+uses the `LLM_ROUTING` profile. The choices are `openrouter` (default) and
+`openai` (direct OpenAI API). `LLM_PROVIDER` is the legacy setting.
+`FORECASTER_MODELS`, `NUMERIC_FORECASTER_MODELS` and `HETEROGENEOUS_RUN_MODEL`
+can override the lineup. [provider.py](bot/llm/provider.py) handles request
+format, token allowances, pricing and endpoint selection.
 
 ### SoCLaaS
 
-The NUS SoC LLM gateway serves open-weight models (including `qwen3.8:27b`)
-with no charge in money, but it is metered and rate-limited. Details are in
-`SOCLAAS.md`; the parts that shape this bot:
-
-- The bot spaces requests to **24 per minute** against a measured limit of 30,
-  process-wide. Tier 2 makes most of a question's calls, so this can add real
-  wall-clock time to a run.
-- Usage counts against a daily and monthly allowance, recorded in `audit.md` as
-  `quota ud` (microdollars, not money).
-- There is **no automatic fallback yet**. Each SoCLaaS route declares a paid
-  OpenRouter route to fall back to, and startup checks that its key is set,
-  but nothing switches to it at runtime. If the gateway is down, Tier 2 calls
-  fail after their retries: research providers degrade, the compiler uses its
-  heuristic brief, and Qwen forecast runs drop out of the ensemble.
-- The API host is reachable from off-campus, including GitHub Actions. The
-  portal's budget endpoint is not, so the bot does not poll it.
+The NUS SoC gateway uses a separate quota. The bot spaces requests at 24 per
+minute. The `soclaas` role resolves to the first model in `SOCLAAS_MODEL_CHAIN`.
+With `QWEN_LADDER=1`, eligible failures can move to later gateway models.
+See [model routing and budgets](ARCHITECTURE.md#model-routing-and-budgets)
+for task overrides, fallback behavior and accounting.
 
 ## Artifacts
 
@@ -145,22 +63,21 @@ Each question writes `docs/runs/<timestamp>/<question_id>_<slug>/`:
 
 | File | Contents |
 |---|---|
-| `research.md` | evidence plan, every provider's raw output, the compiled brief |
-| `runs.md` | the forecast prompt once, then each ensemble run's transcript |
+| `research.md` | evidence plan, included provider sections and compiled brief |
+| `runs.md` | brief prompt, run transcripts, aggregate rationale and any prepared comment |
 | `audit.md` | per-call token / cost / quota table plus a URL ledger with per-tool rollups |
 | `forecast.json` | machine-readable record for scoring and replay |
-| `evolution.md` + `trace/` | how the research changed, step by step |
+| `evolution.md` + `trace/` | research steps, raw forecaster input and call logs when tracing is enabled |
 
 The shared `docs/runs/<timestamp>/run.log` holds the whole run. `docs/` is
 gitignored; the GitHub Actions workflows upload it as a build artifact instead.
 
 ## Cost and usage tracking
 
-`MonetaryCostManager` records every LLM call. Before the call it estimates input
-tokens from the serialized request (`CHARACTERS_PER_TOKEN = 3.2`; every budget
-constant in `bot/llm/cost_manager.py` is in those units) and refuses the call
-if it would breach the per-question hard limit. After the call it records what
-the endpoint reported.
+The [cost manager](bot/llm/cost_manager.py) estimates input tokens from the
+serialized request at 3.2 characters per token. It checks paid requests
+against the question budget and records the usage reported by the endpoint.
+The question ledger closes before the optional comment summary.
 
 How cost is worked out depends on the route that served the call:
 
@@ -179,70 +96,41 @@ reports `total_paid_input_tokens` (excluding free routes),
 On OpenRouter the bot also logs the key's remaining credit before and after each
 run via `GET https://openrouter.ai/api/v1/key`, as a billing-side comparison.
 
-A per-question hard limit can be set with `OPENROUTER_COST_HARD_LIMIT_USD` or
-`--token-limit` / `--cost-limit`. Despite the name, the value is **estimated
-tokens**; `0` tracks usage without enforcing a limit. Forecast runs and the
-binary tiebreaker are also capped at `FORECAST_MAX_OUTPUT_TOKENS` (20000) of
-visible output.
+Set an optional combined limit with `OPENROUTER_COST_HARD_LIMIT_USD` or
+`--token-limit` / `--cost-limit`. The unit is **estimated paid tokens**.
+Zero disables the combined limit. Separate per-question input and output
+limits still apply. Forecast runs and the binary tiebreaker also use
+`FORECAST_MAX_OUTPUT_TOKENS` (default 20,000).
 
 ## Research
 
-Research is `bot/research/pipeline.py:run_research()`, in six stages:
-
-1. **AskNews + resolution sources.** The resolution-source scraper starts as a
-   parallel task (it is the slowest provider and needs only the question text).
-   AskNews is awaited inline.
-2. **1.5 - AskNews filter.** Cuts the AskNews block down to what bears on the
-   question, by relevance rather than by position, before anything reads it.
-3. **Evidence plan.** Decides what evidence the question actually needs and
-   names the artifact that would settle it.
-4. **Providers.** Kalshi / Manifold / Polymarket run in parallel. The three web
-   search providers run as a **fallback chain** - SerpAPI, then Tavily, then
-   Firecrawl - stopping at the first usable result, so enabling all three
-   conserves credits rather than spending them in parallel.
-5. **Artifact check**, then a focused retry aimed only at what is missing, then
-   a re-check if that retry added anything.
-6. **Compile.** `bot/brief/compiler.py` distills everything into one evidence brief, then
-   two deterministic banners are applied that the compiler cannot soften.
-
-Scraping any URL walks a ladder: a per-host adapter if one claims it, then
-Firecrawl `/v2/scrape`, then the local Crawl4AI headless browser, then a Wayback
-snapshot. Every outcome is recorded in `audit.md` and in the trace.
-
-For numeric and discrete questions the primary resolution URL additionally goes
-through a **free** series ladder (`bot/research/resolution/series_discovery.py`): the page as served,
-JSON embedded in inline scripts, iframes one level deep, then data endpoints
-regexed out of the page's own JS bundles. Anything found is reduced at the point
-of retrieval (`bot/research/resolution/series_reduce.py`) to a ~2 KB table of levels, period means and
-empirical ahead-ratio quantiles. No LLM calls, no Firecrawl credits, no browser.
+The [research diagram](ARCHITECTURE.md#research-and-evidence) shows how the
+evidence plan, web results, history tables, source exploration and specialists
+feed the evidence check. The [two research views](ARCHITECTURE.md#what-each-forecaster-sees)
+explain what reaches the models.
 
 ## API Caller
 
-Every API request goes through one path. A research agent (Source Explorer,
-History Builder, Specialist) or the Fetcher names an API and says what it
-wants ("ask_api"). Code finds the API's spec or documentation pages (no model);
-a SoCLaaS model then queries the API until it has the answer or sees the API
-cannot give it, and the items that answer are copied out of the API's replies
-by code. `KNOWN_APIS` in `bot/research/agents/api_caller.py` lists the 24 APIs
-the bot knows (FRED, Treasury Fiscal Data, World Bank, SEC EDGAR, Metaculus,
-Kalshi, Polymarket, USGS, ...); an unlisted API works when its documentation
-address is given. Reads only (GET).
+The [API Caller](ARCHITECTURE.md#page-and-api-access) uses Python to discover
+documentation and make GET requests. The model selects items and code copies
+them from the replies. See [KNOWN_APIS](bot/research/agents/api_caller.py)
+for the registry and shared request implementation.
 
 ## Forecast library
 
-Every run is also published to a private Supabase project, so past forecasts
-outlive GitHub's 14-day artifact retention and can be browsed and analysed from
-a separate website repo.
+The forecast workflows can publish runs to a private Supabase project for
+long-term storage and analysis. A local CLI run only writes files unless
+you invoke the publisher separately.
 
 - **What is stored.** One row per question per run, one row per LLM call, and
   later an outcome and a score. The question's files (`forecast.json`, the
   markdown files gzipped, `trace/` as a tarball) go to a private storage bucket
-  under `runs/<run_id>/<question_id>/`. Tournament submissions, dry runs and
-  manual tests are all recorded, told apart by `workflow` and `submitted`.
-- **Provenance.** Each `forecast.json` now records its run id, commit, workflow,
-  the resolved models and a `schema_version` (`bot/run/provenance.py`). That is what
-  makes accuracy comparable across code versions; it cannot be added to old
-  runs afterwards.
+  under `runs/<run_id>/<question_id>/`. The publisher also accepts dry runs.
+  The `submitted` flag records intent before the POST. Check the run log for
+  confirmation.
+- **Provenance.** Each `forecast.json` includes a run ID, commit, workflow,
+  routing profile and schema version. Compare the profile with the ensemble
+  and call ledger to [identify the models used](ARCHITECTURE.md#tracing-a-decision).
 - **Changing `forecast.json`.** The database stores each file verbatim in a
   `raw` JSON column and promotes only stable fields to columns. Adding a field
   needs nothing. Renaming or restructuring one means bumping `SCHEMA_VERSION` in
@@ -250,9 +138,8 @@ a separate website repo.
   `db/migrations/` to read both shapes; stored rows are never rewritten. Records
   from before provenance existed are published as `schema_version` 1, with
   per-call costs recovered from the rendered usage table.
-- **Publishing.** Every workflow runs `eval_tools/publish_runs.py` after the bot.
-  It is idempotent and can never fail a forecast run: it does nothing without
-  credentials, and a database error marks only that step.
+- **Publishing.** Forecast workflows run `eval_tools/publish_runs.py` as a
+  best-effort step. It skips publishing when credentials are absent.
 - **Scoring.** `score-outcomes.yaml` runs daily, checks unresolved questions
   against Metaculus, and scores forecasts once they resolve (Brier for binary
   and multiple choice, CRPS for numeric) using the same code as
@@ -267,9 +154,9 @@ scores), `accuracy_by_model`, `cost_by_week`.
 ### Setting it up
 
 1. Create a Supabase project and note its URL and service-role (secret) key.
-2. In the SQL editor, run `db/migrations/001_schema.sql`, then
-   `002_supabase_security.sql`. Both are safe to re-run. The second creates the
-   private `forecast-runs` bucket.
+2. Apply the SQL files in [db/migrations](db/migrations/) in numerical order.
+   The first two create the library and private `forecast-runs` bucket.
+   The next two add diagnostics and lineage.
 3. Under Authentication, create your own user, then turn off new sign-ups so
    that user is the only one who can read the library.
 4. Add `SUPABASE_URL` and `SUPABASE_SERVICE_KEY` as GitHub repository secrets
@@ -290,9 +177,8 @@ poetry install
 cp .env.example .env
 ```
 
-There is **one** `.env`, at the repository root. `.env.example`
-documents every variable the code reads; anything not listed below has a
-working default.
+Use a single `.env` at the repository root. See [.env.example](.env.example)
+for configuration examples.
 
 | Variable | When needed | Purpose |
 |---|---|---|
@@ -300,19 +186,19 @@ working default.
 | `ASKNEWS_CLIENT_ID` + `ASKNEWS_SECRET` | always | AskNews OAuth credentials (or `ASKNEWS_API_KEY` instead, never both) |
 | `OPENROUTER_API_KEY` | any model on OpenRouter (the default) | LLM calls |
 | `OPENAI_API_KEY` | `LLM_ROUTING=openai` | LLM calls on the direct OpenAI API |
-| `SOCLAAS_API_KEY` | a Tier model on the SoC gateway | LLM calls on SoCLaaS |
+| `SOCLAAS_API_KEY` | when using the SoC gateway | Research tasks, agents and SoCLaaS forecasts |
 | `SERPAPI_API_KEY` / `TAVILY_API_KEY` / `FIRECRAWL_API_KEY` | recommended | Web search and scraping |
 | `FRED_API_KEY` | optional | FRED through the API Caller |
 | `GITHUB_TOKEN` | optional | GitHub's API through the API Caller (1,000 requests an hour instead of 60) |
 | `TIER1_MODEL` / `TIER2_MODEL` | optional | Which models fill each role (see Choosing models) |
 | `LLM_ROUTING` | optional | Preset when the tier models are unset: `openrouter` (default) or `openai` |
-| `OPENROUTER_COST_HARD_LIMIT_USD` | optional | Per-question estimated-token limit; `0` tracks only |
+| `OPENROUTER_COST_HARD_LIMIT_USD` | optional | Combined paid token limit per question, disabled at `0` |
 | `QUESTION_CONCURRENCY` | optional | Questions forecast in parallel; `0` (default) runs all at once |
 | `ENABLE_*_RESEARCH` | optional | Per-provider toggles, all `true` by default |
 | `SUPABASE_URL` / `SUPABASE_SERVICE_KEY` | optional | Publish runs to the forecast library |
 
-`preflight()` reports any key the chosen models need but can't find, so a
-missing credential fails at startup rather than partway through a question.
+The CLI checks profile credentials at startup. Check the keys for any
+additional models selected through workflow or environment overrides.
 
 Never commit `.env`.
 
@@ -323,17 +209,13 @@ Workflows read credentials from **repository secrets** and settings from
 workflow lists the names it passes through, so a secret or variable that no
 workflow references never reaches the bot.
 
-- **Secrets:** `METACULUS_TOKEN`, `OPENROUTER_API_KEY`, `ASKNEWS_CLIENT_ID`,
-  `ASKNEWS_SECRET`, `SERPAPI_API_KEY`, `TAVILY_API_KEY`, `FIRECRAWL_API_KEY`,
-  `SOCLAAS_API_KEY`, and for the forecast library `SUPABASE_URL` and
-  `SUPABASE_SERVICE_KEY`.
-- **Variables:** `LLM_ROUTING`, `TIER1_MODEL`, `TIER2_MODEL`, and optionally
-  `OPENROUTER_COST_HARD_LIMIT_USD` and the `ENABLE_*_RESEARCH` toggles.
-
-Repository variables apply to **every** workflow, including the scheduled runs
-in `main.yaml` and `main_ec2.yml` (at :04, :24 and :44 past each hour). Setting
-`TIER1_MODEL` / `TIER2_MODEL` therefore switches the tournament runs too, not
-just a manual test.
+The [external cron workflow](.github/workflows/external-cron-forecast.yaml)
+runs on `workflow_dispatch`. It accepts research and forecaster selections
+as inputs and computes the run count from those choices. It does not pass
+`TIER1_MODEL` or `TIER2_MODEL`. Its default concurrency is two questions.
+See [entry points and queue](ARCHITECTURE.md#entry-points-and-queue) for a
+comparison with local defaults and [evaluation workflows](ARCHITECTURE.md#evaluation-and-diagnostics)
+for scoring, diagnostics and audits.
 
 ## Usage
 
@@ -403,6 +285,9 @@ poetry run python -m bot --mode tournament --tournament fall-2026-ai --num-runs 
 | `ai-2027` | AI 2027 |
 
 ## Testing
+
+The local `tests/` directory is gitignored. The following examples require
+a checkout that already has those files.
 
 ```bash
 python tests/test_route_equivalence.py

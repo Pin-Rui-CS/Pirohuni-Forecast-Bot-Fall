@@ -37,6 +37,7 @@ import dotenv  # noqa: E402
 dotenv.load_dotenv(os.path.join(ROOT, ".env"))
 
 from bot.llm import soclaas_models  # noqa: E402
+from fact_audit.pause import PAUSE  # noqa: E402
 from fact_audit import compare, follow, gateway  # noqa: E402
 from fact_audit.collect import map_run  # noqa: E402
 from fact_audit.extract import Extractor, load_saved, mark_rows  # noqa: E402
@@ -182,6 +183,8 @@ def compare_and_follow(run, fetches, units_of, out: str, models: list[str], refe
         json.dump(followed, f, ensure_ascii=False, indent=1)
     with open(os.path.join(out, "result.md"), "w", encoding="utf-8") as f:
         f.write(result_markdown(run, agreement, followed, ref))
+        if PAUSE.pauses:
+            f.write(f"\nPaused {PAUSE.pauses} time(s) for forecast runs, {PAUSE.paused_seconds / 60:.0f} min in all.\n")
     return {"agreement": agreement, "follow": followed, "reference": ref}
 
 

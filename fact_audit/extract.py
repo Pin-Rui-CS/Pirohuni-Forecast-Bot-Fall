@@ -20,6 +20,7 @@ import re
 from dataclasses import asdict, dataclass
 
 from fact_audit import gateway
+from fact_audit.pause import PAUSE
 from fact_audit.collect import Fetch
 from fact_audit.units import Unit, segment
 
@@ -144,6 +145,7 @@ class Extractor:
             prompt = PROMPT.format(source=_source(fetch), units=render(units))
             async with self.sem:
                 for _attempt in range(3):          # the same model; never another model
+                    await PAUSE.wait()             # a running forecast goes first (pause.py)
                     try:
                         reply = await gateway.ask(http, prompt, model=self.model, effort=self.effort,
                                                   max_tokens=self.max_tokens, timeout=self.timeout,

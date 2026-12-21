@@ -40,6 +40,12 @@ name: Fact audit of a stored run
         default: ""
         type: string
 
+# actions: read lets the audit see the bot's forecast runs (fact_audit/pause.py) and
+# fetch an earlier audit's artifact.
+permissions:
+  contents: read
+  actions: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ inputs.question_id }}
   cancel-in-progress: false
@@ -91,7 +97,11 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
 
+      # Waits while a forecast run is going (fact_audit/pause.py). The step's own limit
+      # leaves time inside the job's 350 min for the save steps below; a run stopped
+      # here is continued with resume_from_run.
       - name: Version 2 - facts marked by several models, followed to the brief
+        timeout-minutes: 320
         run: |
           args=(--question-id "${QUESTION_ID}" --out fact-audit/v2 --models "${MODELS}"
                 --reference-models "${REFERENCE}" --concurrency 3 --resume)
@@ -109,6 +119,7 @@ jobs:
           RUN_ID: ${{ inputs.run_id }}
           MODELS: ${{ inputs.models }}
           REFERENCE: ${{ inputs.reference_models }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SOCLAAS_API_KEY: ${{ secrets.SOCLAAS_API_KEY }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
