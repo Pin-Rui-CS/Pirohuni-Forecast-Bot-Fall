@@ -170,16 +170,23 @@ class Follower:
                 return PART
         return CUT if sid in self.cut else NOT_FOUND
 
-    def follow(self, grps: list[dict], fetch_step: dict[str, str]) -> list[Event]:
+    def follow(self, grps: list[dict], fetch_step: dict[str, str],
+               enters: dict[str, str] | None = None) -> list[Event]:
+        """enters: fetch -> the first step that may hold its facts, when that step is not
+        a child of its fetch step (an agent's section step, for the pages the agent read);
+        it is checked itself, then everything after it."""
         events = []
+        enters = enters or {}
         brief = self.finals.get("doc:brief")
         on_way = (self.ancestors(brief) | {brief}) if brief else set()
         for g in grps:
-            start = fetch_step.get(g["fetch_id"])
+            entry = enters.get(g["fetch_id"])
+            start = entry if entry in self.steps else fetch_step.get(g["fetch_id"])
             if start not in self.steps:
                 continue
             mine = {}
-            for sid in self.reach(start):
+            walk = ([start] if entry in self.steps else []) + self.reach(start)
+            for sid in walk:
                 ev = Event(g["group_id"], sid, self.steps[sid]["stage"], self.state(g, sid))
                 mine[sid] = ev
                 events.append(ev)
@@ -200,8 +207,11 @@ class Follower:
             for sid, ev in mine.items():
                 if ev.state != NOT_FOUND or sid not in on_way or not self.is_text(sid):
                     continue
+                if sid == entry:          # the agent's own output lacks it: dropped there
+                    ev.first_missing, marked = True, True
+                    continue
                 for p in self.steps[sid].get("parents") or []:
-                    if p == start or (p in mine and mine[p].state in FOUND and self.is_text(p)):
+                    if (p == start and entry not in self.steps) or (p in mine and mine[p].state in FOUND and self.is_text(p)):
                         ev.first_missing, marked = True, True
                         break
             if not marked and any(ev.state == CUT for sid, ev in mine.items() if sid in on_way):

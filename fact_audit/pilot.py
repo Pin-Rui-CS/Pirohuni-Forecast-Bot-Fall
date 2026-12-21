@@ -171,7 +171,7 @@ def compare_and_follow(run, fetches, units_of, out: str, models: list[str], refe
     fetch_kind = {f.fetch_id: f.kind for f in run.fetches}
     fol = follow.Follower(run.steps, os.path.join(run.question_dir, "trace"))
     group_rows = compare.rows([g for g in grs if g.counted])
-    events = fol.follow(group_rows, fetch_step)
+    events = fol.follow(group_rows, fetch_step, {f.fetch_id: f.enters for f in run.fetches if f.enters})
     fate = follow.fates(fol, group_rows, events)
     _jsonl(os.path.join(out, "events.jsonl"), follow.rows(events))
     _jsonl(os.path.join(out, "fates.jsonl"), ({"group_id": k, **v} for k, v in fate.items()))

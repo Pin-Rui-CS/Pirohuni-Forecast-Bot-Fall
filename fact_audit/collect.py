@@ -5,9 +5,12 @@ references it read and wrote; the step graph is diagnostics.lineage's, built
 from those declared reads/writes, never from stage names.
 
 A Fetch is a text facts can come FROM, as the bot received it:
-  page     a page the bot downloaded (scrape events; agent_page from trace v2)
+  page     a page the bot downloaded (scrape events; agent_page from trace v2, or from
+           trace/sources.jsonl: the pages the History Builder, Source Explorer and specialists read)
+  image    an agent's reading of a picture (trace/sources.jsonl agent_image)
   listing  a search-results listing: titles and snippets the search engine returned
-  api      what an API call returned to the API agent (not its catalogue lookups)
+  api      what an API call returned to the API agent (not its catalogue lookups); from
+           trace/sources.jsonl, what the API Caller handed an agent (agent_api)
   question a field of the question itself (title, resolution criteria, ...)
 
 What a run did not save cannot be audited; `gaps` names each such hole so a
@@ -31,13 +34,16 @@ _LISTING_HIT = re.compile(r"^\s*(\d+)\.\s+(https?://\S+)", re.M)
 @dataclass
 class Fetch:
     fetch_id: str
-    kind: str              # page | listing | section (Public Data APIs) | question
+    kind: str              # page | image | api | listing | section (Public Data APIs) | question
     url: str               # the page, the query's engine, or "question:<field>"
     step_id: str | None    # the Step that produced it (None for question fields)
     text: str
     status: str = "ok"
     meta: dict = field(default_factory=dict)
     module: str = ""       # research module that retrieved it (fact_audit.modules)
+    # The first step on its way to the brief that may hold its facts, when that is not a
+    # child of step_id: an agent's section step (the agent's output), for what it read.
+    enters: str | None = None
 
     def row(self) -> dict:
         out = asdict(self)
@@ -80,6 +86,62 @@ def _steps(lin: dict) -> list[dict]:
 API_SECTION = "section:Public Data APIs"
 
 
+# What an agent received, as trace/sources.jsonl recorded it (bot/trace/sources.py):
+# its kind there -> the Fetch kind here.
+AGENT_SOURCES = {"agent_page": "page", "agent_image": "image", "agent_api": "api"}
+
+
+def _agent_sources(qdir: str, art: RunArtifacts) -> list[Fetch]:
+    """The pages, pictures and API Caller answers the agents received. Each is linked
+    to the step that read it: the first model step of the same lane, at or after it
+    was recorded, whose text names it (its URL, or the api:N key); failing that, the
+    first model step of that lane after it. Not linked (None): no such step."""
+    path = long_path(os.path.join(qdir, "trace", "sources.jsonl"))
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as f:
+        rows = [json.loads(line) for line in f if line.strip()]
+    turns = [e for e in art.trace_events if (e.get("lineage") or {}).get("kind") == "model"]
+    # An agent's output: the step that writes its lane's section ("section:History Tables").
+    section_step = {}
+    for e in art.trace_events:
+        for ref in (e.get("lineage") or {}).get("writes") or []:
+            if ref.startswith("section:"):
+                section_step.setdefault(ref[len("section:"):], f"n{e['seq']}")
+    texts: dict[int, str] = {}
+
+    def text_of(event: dict) -> str:
+        if event["seq"] not in texts:
+            texts[event["seq"]] = art.payload(event) or ""
+        return texts[event["seq"]]
+
+    out = []
+    for n, row in enumerate(r for r in rows if r.get("kind") in AGENT_SOURCES):
+        text = ""
+        if row.get("file"):
+            try:
+                with open(long_path(os.path.join(qdir, "trace", row["file"])), encoding="utf-8",
+                          errors="replace") as f:
+                    text = f.read()
+            except OSError:
+                pass
+        lane, ts, target = row.get("lane"), row.get("ts") or "", row.get("target") or ""
+        name = target.split(" ", 1)[0] if row["kind"] == "agent_api" else target
+        later = [e for e in turns if (e.get("lineage") or {}).get("lane") == lane and (e.get("ts") or "") >= ts]
+        step = next((e for e in later if name and name in text_of(e)), later[0] if later else None)
+        meta = row.get("meta") or {}
+        module = label_module(meta.get("agent")).module if meta.get("agent") else section_module(lane).module
+        out.append(Fetch(f"s{n + 1}", AGENT_SOURCES[row["kind"]], target,
+                         f"n{step['seq']}" if step else None, text,
+                         status="ok" if text else (row.get("status") or "not saved"),
+                         meta={"source": row.get("id"), "kind": row["kind"], "lane": lane,
+                               "linked_by": ("named" if step and name in text_of(step) else
+                                             "lane order" if step else "not linked"),
+                               **{k: v for k, v in meta.items() if k in ("agent", "method", "raw_chars", "status")}},
+                         module=module, enters=section_step.get(lane)))
+    return out
+
+
 def map_run(qdir: str) -> Run:
     art = load(qdir)
     lin = lineage.build(art)
@@ -104,13 +166,15 @@ def map_run(qdir: str) -> Run:
         elif API_SECTION in ((event.get("lineage") or {}).get("writes") or []):
             fetches.append(Fetch(sid, "section", "Public Data APIs (section)", sid, art.payload(event),
                                  meta={"lane": lane}, module=API))
+    recorded = _agent_sources(qdir, art) if fmt < 2 else []   # v2 traces hold agent_page events
+    fetches.extend(recorded)
     for name in QUESTION_FIELDS:
         value = str(art.question.get(name) or "").strip()
         if value:
             fetches.append(Fetch(f"q:{name}", "question", f"question:{name}", None, value, module="Question"))
     gaps = []
     stages = {e.get("stage") for e in art.trace_events}
-    if fmt < 2:
+    if fmt < 2 and not recorded:
         agent_turns = sum(1 for e in art.trace_events if e.get("stage") in ("history", "explore", "specialist"))
         gaps.append({"gap": "agent pages not saved",
                      "detail": f"trace format {fmt}: pages the History Builder, Source Explorer and "
@@ -120,7 +184,13 @@ def map_run(qdir: str) -> Run:
         gaps.append({"gap": "AskNews articles not saved",
                      "detail": "only the filtered AskNews text is in the trace; the articles AskNews "
                                "returned are not, so facts first seen in AskNews have no Fetch."})
-    empty = [f.fetch_id for f in fetches if f.kind == "page" and not f.text]
+    unlinked = [f.fetch_id for f in recorded if not f.step_id and not f.enters]
+    if unlinked:
+        gaps.append({"gap": "agent sources with no reading step",
+                     "detail": f"{len(unlinked)} recorded agent sources matched no step of their lane; "
+                               "only the brief and raw view are checked for their facts",
+                     "fetch_ids": unlinked})
+    empty = [f.fetch_id for f in fetches if f.kind in ("page", "image", "api") and not f.text]
     if empty:
         gaps.append({"gap": "fetches with no text", "detail": f"{len(empty)} failed or empty page reads",
                      "fetch_ids": empty})
