@@ -12,7 +12,7 @@ from bot.trace import source_ledger
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_URL_RANKING_MODEL = "anthropic/claude-sonnet-5"
+DEFAULT_URL_RANKING_MODEL = "anthropic/claude-sonnet-5.6"
 DEFAULT_MAX_RANKED_URLS = 20
 
 

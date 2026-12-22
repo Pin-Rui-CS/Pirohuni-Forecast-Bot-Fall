@@ -26,7 +26,7 @@ from bot.trace import source_ledger
 
 logger = logging.getLogger(__name__)
 
-ARTIFACT_CHECK_MODEL = "anthropic/claude-sonnet-5"
+ARTIFACT_CHECK_MODEL = "anthropic/claude-sonnet-5.6"
 # The artifact check reads every research section whole. Until 2026-12-17 they
 # were fitted into 60,000 chars (head and tail kept, the middle elided); in 98
 # runs the research ran to ~250,000 chars. The check's SoCLaaS models hold

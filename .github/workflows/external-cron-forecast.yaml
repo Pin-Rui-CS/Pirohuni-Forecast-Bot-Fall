@@ -46,7 +46,7 @@ name: Forecast via external cron
         default: false
         type: boolean
       forecaster_claude_opus:
-        description: "Forecaster (reads the brief): Claude Opus 5.5"
+        description: "Forecaster (reads the brief): Claude Opus 5.6"
         required: false
         default: true
         type: boolean
@@ -60,7 +60,7 @@ name: Forecast via external cron
         # line-up beat Opus 50 / Sol 25 / raw 25 by +2.6 peer points per question (95% CI
         # +0.6 to +4.3). Binary and multiple choice keep the forecasters ticked above.
         # Fable costs ~$0.50 per numeric call, so a numeric question costs ~$0.71 (was ~$0.30).
-        description: "Numeric/discrete only: Fable 5.2 (50%) + Opus 5.5 (25%) + the raw-research run (25%), no Sol. Off = the forecasters ticked above"
+        description: "Numeric/discrete only: Fable 5.2 (50%) + Opus 5.6 (25%) + the raw-research run (25%), no Sol. Off = the forecasters ticked above"
         required: false
         default: true
         type: boolean
@@ -69,7 +69,7 @@ name: Forecast via external cron
         # pricier than Opus ($0.19 vs $0.14), it was cut off on ~1 in 4 calls (each then
         # redone on Astra at ~$0.47), and it caused every question over $1. Without it the
         # 30 questions since 2026-11-03 cost $0.26 on average, $0.32 at most.
-        description: "Forecaster (reads the brief): Claude Sonnet 5 (off by default since 2026-11-12: cost)"
+        description: "Forecaster (reads the brief): Claude Sonnet 5.6 (off by default since 2026-11-12: cost)"
         required: false
         default: false
         type: boolean
@@ -86,8 +86,8 @@ name: Forecast via external cron
         options:
           - "SoCLaaS DeepSeek->Qwen (free)"
           - "Qwen 3.8 27B (free)"
-          - "Claude Sonnet 5"
-          - "Claude Opus 5.5"
+          - "Claude Sonnet 5.6"
+          - "Claude Opus 5.6"
           - "GPT-6.1 Sol"
           - "GPT-6 Astra"
           - "none"
@@ -221,15 +221,15 @@ jobs:
           FC_QWEN="${FC_QWEN:-false}"; RAW_FORECASTER="${RAW_FORECASTER:-SoCLaaS DeepSeek->Qwen (free)}"
           MODELS=()
           [ "$FC_GPT6_ASTRA" = "true" ] && MODELS+=("openai/gpt-6-astra")
-          [ "$FC_CLAUDE_OPUS" = "true" ] && MODELS+=("anthropic/claude-opus-5.5")
+          [ "$FC_CLAUDE_OPUS" = "true" ] && MODELS+=("anthropic/claude-opus-5.6")
           [ "$FC_GPT56_SOL" = "true" ] && MODELS+=("openai/gpt-6.1-sol")
-          [ "$FC_CLAUDE_SONNET" = "true" ] && MODELS+=("anthropic/claude-sonnet-5")
+          [ "$FC_CLAUDE_SONNET" = "true" ] && MODELS+=("anthropic/claude-sonnet-5.6")
           # "soclaas" = the head of SOCLAAS_MODEL_CHAIN, falling back down it.
           [ "$FC_QWEN" = "true" ] && MODELS+=("soclaas")
           if [ "${#MODELS[@]}" -eq 0 ]; then echo "Tick at least one brief forecaster." >&2; exit 1; fi
           case "$RAW_FORECASTER" in
-            "Claude Sonnet 5") RAW_MODEL="anthropic/claude-sonnet-5" ;;
-            "Claude Opus 5.5") RAW_MODEL="anthropic/claude-opus-5.5" ;;
+            "Claude Sonnet 5.6") RAW_MODEL="anthropic/claude-sonnet-5.6" ;;
+            "Claude Opus 5.6") RAW_MODEL="anthropic/claude-opus-5.6" ;;
             "GPT-6.1 Sol") RAW_MODEL="openai/gpt-6.1-sol" ;;
             "GPT-6 Astra") RAW_MODEL="openai/gpt-6-astra" ;;
             "SoCLaaS DeepSeek->Qwen (free)") RAW_MODEL="soclaas" ;;
@@ -249,12 +249,12 @@ jobs:
           export FORECASTER_TIEBREAKER_MODEL="anthropic/claude-fable-5.2"
           # Opus gets half the ensemble average; the other runs split the rest
           # (forecasters.base.run_weights; chosen 2026-11-03 from 105 resolved questions).
-          export FORECASTER_WEIGHTS="anthropic/claude-opus-5.5=0.5"
+          export FORECASTER_WEIGHTS="anthropic/claude-opus-5.6=0.5"
           # Numeric and discrete questions: their own brief forecasters and weights
           # (bot.config NUMERIC_FORECASTER_*). The run count still comes from the
           # forecasters ticked above, so keep those at two (with the raw run, 3 runs).
           if [ "${NUMERIC_FABLE:-true}" = "true" ]; then
-            export NUMERIC_FORECASTER_MODELS="anthropic/claude-fable-5.2,anthropic/claude-opus-5.5"
+            export NUMERIC_FORECASTER_MODELS="anthropic/claude-fable-5.2,anthropic/claude-opus-5.6"
             export NUMERIC_FORECASTER_WEIGHTS="anthropic/claude-fable-5.2=0.5"
           fi
           export FORECASTER_BACKUP_MODEL="openai/gpt-6-astra"

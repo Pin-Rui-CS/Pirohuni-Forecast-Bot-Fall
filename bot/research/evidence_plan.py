@@ -8,7 +8,7 @@ from bot.research.search import query_settings
 from bot.trace import research_trace
 
 
-DEFAULT_EVIDENCE_PLAN_MODEL = "anthropic/claude-sonnet-5"
+DEFAULT_EVIDENCE_PLAN_MODEL = "anthropic/claude-sonnet-5.6"
 
 # Section headings that callers pick out of the formatted plan by name
 # (plan_sections). Both _format_plan and _fallback_plan use these constants,

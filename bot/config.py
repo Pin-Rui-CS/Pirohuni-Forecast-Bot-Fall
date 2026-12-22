@@ -50,7 +50,7 @@ NUM_RUNS_PER_QUESTION = 3
 #
 # --- Under LLM_PROVIDER=openai ------------------------------------------------
 # The pool below cannot simply be translated model-by-model: llm_provider maps
-# BOTH anthropic/claude-opus-5.5 and openai/gpt-5.6-sol onto gpt-5.6-sol, which
+# BOTH anthropic/claude-opus-5.6 and openai/gpt-5.6-sol onto gpt-5.6-sol, which
 # would make runs 1 and 2 the same model on the same brief. That is not an
 # ensemble -- and because the GPT-5 models reject `temperature`, the two runs
 # could not even be decorrelated by sampling. The OpenAI pool is therefore a
@@ -75,7 +75,7 @@ FORECASTER_TIEBREAKER_MODEL = os.getenv(
 # not shrink the ensemble. Empty = off. The raw-research run is not covered.
 FORECASTER_BACKUP_MODEL = (os.getenv("FORECASTER_BACKUP_MODEL") or "").strip()
 # Shares of the ensemble average for named models, "model=share,...", e.g.
-# "anthropic/claude-opus-5.5=0.5"; every other run splits the rest equally
+# "anthropic/claude-opus-5.6=0.5"; every other run splits the rest equally
 # (forecasters.base.run_weights). Empty = equal weights. Chosen 2026-11-03 from
 # 105 resolved questions: Opus at 50% beat the equal average by ~+1.5 baseline
 # points/question on binary and ~+2 on numeric, with less spread than Opus alone.

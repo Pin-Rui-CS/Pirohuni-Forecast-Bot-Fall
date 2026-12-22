@@ -304,7 +304,7 @@ def _image_message(prompt: str, images: list[tuple[str, bytes]]) -> dict:
 
 async def call_llm(
     prompt: str,
-    model: str = "anthropic/claude-opus-5.5",
+    model: str = "anthropic/claude-opus-5.6",
     temperature: float = 0.3,
     _label: str = "forecast",
     return_transcript: bool = False,
@@ -326,7 +326,7 @@ async def call_llm(
 
 async def _call_llm(
     prompt: str,
-    model: str = "anthropic/claude-opus-5.5",
+    model: str = "anthropic/claude-opus-5.6",
     temperature: float = 0.3,
     _label: str = "forecast",
     return_transcript: bool = False,
@@ -353,7 +353,7 @@ async def _call_llm(
     that reads images (the chart reader). The prompt is then not cached.
 
     ``model`` is given in the bot's internal namespace (e.g.
-    ``anthropic/claude-opus-5.5``, which names the *role* as much as the model)
+    ``anthropic/claude-opus-5.6``, which names the *role* as much as the model)
     and is translated to the active provider's namespace here, so logs, the
     transcript, and the usage ledger all record what actually ran.
     """

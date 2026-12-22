@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 # Routed by label: "<platform>/market-comparison" falls under the platform's
 # research prefix, so it runs where that platform's relevance scoring runs.
-COMPARISON_MODEL = "anthropic/claude-sonnet-5"
+COMPARISON_MODEL = "anthropic/claude-sonnet-5.6"
 
 SAME, UPPER, LOWER, CLOSE, RELATED = (
     "Same question", "Upper limit", "Lower limit", "Close estimate", "Related only")

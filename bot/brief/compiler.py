@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 ProviderResult = tuple[str, str]
 
-_DEFAULT_MODEL = "anthropic/claude-opus-5.5"
+_DEFAULT_MODEL = "anthropic/claude-opus-5.6"
 # Total budget for all sections handed to the compiler LLM. When the combined
 # research exceeds it, oversized sections are COMPRESSED WITH A READER (a
 # cheaper LLM pass that must preserve every distinct claim), never cut with
@@ -53,7 +53,7 @@ _TRUNCATION_NOTICE = (
     "not empty — if an evidence item references a section you cannot find, that is why. "
     "Treat the absence of a section as unknown, never as evidence of nothing.\n"
 )
-_PRECOMPRESS_MODEL = "anthropic/claude-sonnet-5"
+_PRECOMPRESS_MODEL = "anthropic/claude-sonnet-5.6"
 _MAX_PRECOMPRESS_CALLS = 3
 _PRECOMPRESS_CHUNK_CHARS = 90_000
 _PRECOMPRESS_MIN_TARGET_CHARS = 10_000

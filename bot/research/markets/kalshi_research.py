@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 
 # The INTERNAL role name. Resolving it here used to bind the concrete
 # model at import time, before routing could know where it should go.
-_KALSHI_SCORING_MODEL = "anthropic/claude-sonnet-5"
+_KALSHI_SCORING_MODEL = "anthropic/claude-sonnet-5.6"
 
 _KALSHI_API_BASE = "https://external-api.kalshi.com/trade-api/v2"
 # Kalshi's own site search (the box on kalshi.com). Not part of the documented

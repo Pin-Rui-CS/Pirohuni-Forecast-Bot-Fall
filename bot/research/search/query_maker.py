@@ -15,7 +15,7 @@ from bot.research.search import query_settings
 logger = logging.getLogger(__name__)
 
 DEFAULT_QUERY_COUNT = 8
-DEFAULT_QUERY_GENERATION_MODEL = "anthropic/claude-sonnet-5"
+DEFAULT_QUERY_GENERATION_MODEL = "anthropic/claude-sonnet-5.6"
 
 
 @dataclass(frozen=True)

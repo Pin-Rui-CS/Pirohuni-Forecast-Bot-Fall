@@ -33,7 +33,7 @@ from bot.trace import research_trace
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_ASKNEWS_FILTER_MODEL = "anthropic/claude-sonnet-5"
+DEFAULT_ASKNEWS_FILTER_MODEL = "anthropic/claude-sonnet-5.6"
 # Below this the block is already small enough that a filter call costs more
 # than it saves.
 _MIN_CHARS_TO_FILTER = 6_000

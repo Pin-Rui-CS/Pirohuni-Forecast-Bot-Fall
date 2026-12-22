@@ -44,7 +44,7 @@ logger = logging.getLogger(__name__)
 # Cheap/fast model for relevance scoring only
 # The INTERNAL role name. Resolving it here used to bind the concrete
 # model at import time, before routing could know where it should go.
-_POLYMARKET_SCORING_MODEL = "anthropic/claude-sonnet-5"
+_POLYMARKET_SCORING_MODEL = "anthropic/claude-sonnet-5.6"
 
 _GAMMA_API_BASE = "https://gamma-api.polymarket.com"
 _MAX_RESULTS = 3              # max markets included in final output

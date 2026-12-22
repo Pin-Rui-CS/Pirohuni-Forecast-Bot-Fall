@@ -92,7 +92,7 @@ _LABELS = (  # (prefix, module, sub) -- first match wins
 
 
 def label_module(label: str | None) -> Module:
-    """A model call's task label ("numeric-forecast[claude-opus-5.5]", "kalshi/relevance-scoring")."""
+    """A model call's task label ("numeric-forecast[claude-opus-5.6]", "kalshi/relevance-scoring")."""
     label = (label or "").strip()
     if not label:
         return Module("Unlabelled")

@@ -32,7 +32,7 @@ from bot.scrapers.fetch import (  # noqa: F401 - scrape_adequacy/thin_content_ba
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_EXTRACT_MODEL = "anthropic/claude-sonnet-5"
+DEFAULT_EXTRACT_MODEL = "anthropic/claude-sonnet-5.6"
 DEFAULT_MAX_SCRAPE_CYCLES = 3
 # Every scraped page reaches the extract stage whole, and the extract stage
 # reads a cycle's pages whole (2026-12-17). Until then a page was cut at

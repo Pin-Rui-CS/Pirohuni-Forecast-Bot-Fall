@@ -14,8 +14,8 @@ Select a routing mode with one env var::
 existing .env files and CI variables keep working unchanged.
 
 Why a translation layer instead of editing every call site: the bot names its
-models in 18 places across 13 files (``anthropic/claude-opus-5.5`` for the
-forecaster/compiler/tiebreaker roles, ``anthropic/claude-sonnet-5`` for the
+models in 18 places across 13 files (``anthropic/claude-opus-5.6`` for the
+forecaster/compiler/tiebreaker roles, ``anthropic/claude-sonnet-5.6`` for the
 research utilities). Those names carry the *role*, not a vendor commitment.
 ``route_for`` maps them onto a concrete endpoint and id at the client boundary,
 so switching endpoints touches no call site and reverting is one env var.
@@ -161,8 +161,8 @@ def base_url() -> str:
 # claude-opus-5.5 ($4/$20) on 2026-09-23, so sol is now the pricier side of
 # that swap on output; it stays the closest OpenAI equivalent.
 MODEL_TRANSLATION: Final[dict[str, str]] = {
-    "anthropic/claude-opus-5.5": "gpt-5.6-sol",
-    "anthropic/claude-sonnet-5": "gpt-5.6-terra",
+    "anthropic/claude-opus-5.6": "gpt-5.6-sol",
+    "anthropic/claude-sonnet-5.6": "gpt-5.6-terra",
     # Already-OpenAI names: strip the OpenRouter vendor prefix.
     "openai/gpt-5.6-sol": "gpt-5.6-sol",
     "openai/gpt-5.6-terra": "gpt-5.6-terra",
@@ -590,8 +590,8 @@ class Profile:
 # Internal role-carrying names the bot uses. Every profile must answer for all
 # of them, so a missing route is a build-time error rather than a 404 mid-run.
 INTERNAL_MODEL_NAMES: Final[tuple[str, ...]] = (
-    "anthropic/claude-opus-5.5",
-    "anthropic/claude-sonnet-5",
+    "anthropic/claude-opus-5.6",
+    "anthropic/claude-sonnet-5.6",
     "openai/gpt-5.6-sol",
     "openai/gpt-5.6-terra",
     "openai/gpt-5.6-luna",
@@ -616,8 +616,8 @@ INTERNAL_MODEL_NAMES: Final[tuple[str, ...]] = (
 #
 # Unset means unchanged: LLM_ROUTING still selects a legacy preset, and each
 # role name keeps routing to itself. The overrides are a layer on top.
-TIER1_ROLE: Final = "anthropic/claude-opus-5.5"
-TIER2_ROLE: Final = "anthropic/claude-sonnet-5"
+TIER1_ROLE: Final = "anthropic/claude-opus-5.6"
+TIER2_ROLE: Final = "anthropic/claude-sonnet-5.6"
 TIER1_ROLE_NAMES: Final[frozenset[str]] = frozenset(
     {TIER1_ROLE, "openai/gpt-5.6-sol"}
 )
@@ -843,15 +843,15 @@ def _openrouter_profile() -> Profile:
     return _apply_tier_choice(Profile(
         name=PROVIDER_OPENROUTER,
         routes={name: _openrouter_route(name) for name in INTERNAL_MODEL_NAMES},
-        default_forecaster="anthropic/claude-opus-5.5",
-        forecaster_pool=("anthropic/claude-opus-5.5", "openai/gpt-6.1-sol"),
-        heterogeneous_model="anthropic/claude-sonnet-5",
+        default_forecaster="anthropic/claude-opus-5.6",
+        forecaster_pool=("anthropic/claude-opus-5.6", "openai/gpt-6.1-sol"),
+        heterogeneous_model="anthropic/claude-sonnet-5.6",
     ))
 
 
 def _openai_profile() -> Profile:
     # The pool is a capability ladder, not a lineage mix: MODEL_TRANSLATION
-    # maps BOTH anthropic/claude-opus-5.5 and openai/gpt-5.6-sol onto
+    # maps BOTH anthropic/claude-opus-5.6 and openai/gpt-5.6-sol onto
     # gpt-5.6-sol, so a lineage pool would make runs 1 and 2 the same model on
     # the same brief -- and temperature is dropped here, so they could not even
     # be decorrelated by sampling. Accepted cost of a single-vendor setup.
@@ -903,7 +903,7 @@ def _reverse_index(profile: Profile) -> dict[str, Route]:
     """Concrete ``model_id`` -> Route, for callers that resolved early.
 
     Several internal names can share one concrete id (under the OpenAI profile
-    both ``anthropic/claude-opus-5.5`` and ``openai/gpt-5.6-sol`` become
+    both ``anthropic/claude-opus-5.6`` and ``openai/gpt-5.6-sol`` become
     ``gpt-5.6-sol``). That is fine while they share a policy; it is a genuine
     ambiguity if they ever do not, so say so loudly rather than picking one.
     """
