@@ -2,8 +2,7 @@
 
 Extracted from resolution_criteria_scraper so BOTH the resolution path and the
 general research scrape path (scrape_cycles._scrape_targets) share one
-Firecrawl client, one process-level exhaustion flag, and one per-question
-credit budget.
+Firecrawl client and one per-question credit budget.
 
 Budget model (one budget per scrape-dedupe scope, i.e. per question):
 - Hard cap: FIRECRAWL_QUESTION_CREDIT_CAP credits per question (default 25).
@@ -20,9 +19,7 @@ Budget model (one budget per scrape-dedupe scope, i.e. per question):
   most one scrape's overage).
 
 Error contract, mirroring the original resolution-path semantics:
-- FirecrawlCreditError: the key cannot recover this run (out of credits, auth
-  failure). Callers set the process-level flag via mark_firecrawl_exhausted()
-  and stop probing Firecrawl.
+- FirecrawlCreditError: Firecrawl is unavailable for this run.
 - FirecrawlBudgetExceededError: this QUESTION's cap is reached. Fall back to
   Crawl4AI for the URL; other questions in the process are unaffected.
 - Any other exception (timeout, page error, double rate-limit): fall back to
@@ -41,10 +38,10 @@ import httpx
 
 from bot.config import (
     ENABLE_RESOLUTION_SOURCE_RESEARCH,
-    FIRECRAWL_API_KEY,
     FIRECRAWL_QUESTION_CREDIT_CAP,
     FIRECRAWL_RESOLUTION_CREDIT_RESERVE,
 )
+from bot.scrapers.firecrawl_client import FirecrawlCreditError, firecrawl_exhausted, post_firecrawl
 
 logger = logging.getLogger(__name__)
 
@@ -62,49 +59,15 @@ RESOLUTION_MAX_AGE_MS = 3_600_000
 # a day; a 6 h window makes repeat scrapes of hot URLs near-instant.
 GENERAL_MAX_AGE_MS = 21_600_000
 
-# Substrings in a Firecrawl error/status that mean the key cannot recover this
-# run (out of credits, auth failure).
-_EXHAUSTION_MARKERS = (
-    "402",
-    "payment required",
-    "401",
-    "unauthorized",
-    "invalid api key",
-    "403",
-    "forbidden",
-    "insufficient",
-    "out of credit",
-    "no credit",
-    "quota",
-    "usage limit",
-)
-
-
-class FirecrawlCreditError(RuntimeError):
-    """Raised when Firecrawl fails in a way that will not recover this run."""
-
 
 class FirecrawlBudgetExceededError(RuntimeError):
     """Raised when the per-question Firecrawl credit cap would be exceeded."""
 
 
-# Process-level memo: once Firecrawl signals credit/auth exhaustion, every
-# later URL this run skips straight to the Crawl4AI fallback without re-probing.
-_exhausted = False
-
 _BUDGET_LOCK = threading.Lock()
 _spent: dict[str, int] = {}
 _priority_spent: dict[str, int] = {}
 _reserve_released: set[str] = set()
-
-
-def firecrawl_exhausted() -> bool:
-    return _exhausted
-
-
-def mark_firecrawl_exhausted() -> None:
-    global _exhausted
-    _exhausted = True
 
 
 def _current_scope() -> str:
@@ -185,11 +148,6 @@ def reset_firecrawl_budget(scope: str | None = None) -> None:
         _reserve_released.discard(scope)
 
 
-def _looks_like_exhaustion(text: str) -> bool:
-    lowered = str(text or "").lower()
-    return any(marker in lowered for marker in _EXHAUSTION_MARKERS)
-
-
 def _retry_after_seconds(response: httpx.Response) -> float:
     raw = response.headers.get("retry-after", "")
     try:
@@ -204,17 +162,18 @@ def _is_pdf_address(url: str) -> bool:
     return urlparse(url).path.lower().endswith(".pdf")
 
 
-async def _post_scrape(payload: dict, timeout: int) -> httpx.Response:
+async def _post_scrape(payload: dict, timeout: int) -> dict:
     # Give the HTTP client a little headroom over Firecrawl's own page timeout.
     async with httpx.AsyncClient(timeout=max(1, int(timeout)) + 15) as client:
-        return await client.post(
-            FIRECRAWL_SCRAPE_URL,
-            headers={
-                "Authorization": f"Bearer {FIRECRAWL_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-        )
+        try:
+            return await post_firecrawl(client, FIRECRAWL_SCRAPE_URL, payload)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 429:
+                raise
+            delay = _retry_after_seconds(exc.response)
+            logger.info("Firecrawl rate-limited for %s; retrying once in %.1fs.", payload["url"], delay)
+            await asyncio.sleep(delay)
+            return await post_firecrawl(client, FIRECRAWL_SCRAPE_URL, payload)
 
 
 async def firecrawl_scrape_markdown(
@@ -264,16 +223,13 @@ async def firecrawl_scrape_page(
     page chrome, where such widgets often live. Both cost extra latency, so the
     ladder only spends them after an ordinary fetch came back inadequate.
     """
-    if _exhausted:
-        raise FirecrawlCreditError("Firecrawl disabled for this run (credits/auth exhausted).")
-    if not FIRECRAWL_API_KEY:
-        raise FirecrawlCreditError("Missing FIRECRAWL_API_KEY for Firecrawl scraping.")
-
     if _is_pdf_address(url):
         # Firecrawl bills a PDF per page and the cost is known only afterwards, so a
         # per-question cap cannot stop it (Q47476, 2026-12-20: one bill, ~4,100
         # credits, the account emptied). PDFs are read by the free PDF reader.
         raise FirecrawlBudgetExceededError(f"PDF not sent to Firecrawl (billed per page): {url}")
+    if firecrawl_exhausted():
+        raise FirecrawlCreditError("Firecrawl unavailable: missing credentials or credits exhausted.")
     scope = _current_scope()
     if not _try_charge(scope, priority):
         raise FirecrawlBudgetExceededError(
@@ -298,44 +254,17 @@ async def firecrawl_scrape_page(
         payload["waitFor"] = int(wait_for_ms)
 
     try:
-        response = await _post_scrape(payload, timeout)
-        if response.status_code == 429:
-            delay = _retry_after_seconds(response)
-            logger.info(
-                "Firecrawl rate-limited (HTTP 429) for %s; retrying once in %.1fs.",
-                url,
-                delay,
-            )
-            await asyncio.sleep(delay)
-            response = await _post_scrape(payload, timeout)
+        body = await _post_scrape(payload, timeout)
+    except FirecrawlCreditError:
+        _refund(scope, priority)
+        raise
     except httpx.HTTPError as exc:
         _refund(scope, priority)
         raise RuntimeError(f"Firecrawl request failed for {url!r}: {exc}") from exc
 
-    if response.status_code == 429:
-        # A persistent rate limit is a THIS-URL problem, not key exhaustion:
-        # refund and let the caller fall back to Crawl4AI without disabling
-        # Firecrawl for the rest of the run.
-        _refund(scope, priority)
-        raise RuntimeError(f"Firecrawl rate-limited (HTTP 429) twice for {url!r}.")
-    if response.status_code in (401, 402, 403):
-        _refund(scope, priority)
-        raise FirecrawlCreditError(
-            f"Firecrawl scrape returned HTTP {response.status_code} for {url}: "
-            f"{response.text[:300]}"
-        )
-    if response.status_code >= 400:
-        _refund(scope, priority)
-        response.raise_for_status()
-
     # 2xx from here on: the scrape ran, keep the charge.
-    body = response.json()
-    if not isinstance(body, dict):
-        raise ValueError(f"Firecrawl scrape response for {url!r} was not a JSON object.")
     if body.get("success") is False:
         error = body.get("error") or body.get("message") or body
-        if _looks_like_exhaustion(error):
-            raise FirecrawlCreditError(f"Firecrawl scrape error for {url!r}: {error}")
         raise ValueError(f"Firecrawl scrape error for {url!r}: {error}")
 
     data = body.get("data", body)

@@ -34,9 +34,11 @@ _cache: tuple[tuple, re.Pattern | None] | None = None
 def _values_pattern() -> re.Pattern | None:
     """The secret values in the environment, longest first (recomputed when it changes)."""
     global _cache
-    values = tuple(sorted({v.strip() for k, v in os.environ.items()
-                           if _SECRET_NAME.search(k) and v and len(v.strip()) >= _MIN_SECRET_CHARS},
-                          key=len, reverse=True))
+    secrets = {v.strip() for k, v in os.environ.items()
+               if _SECRET_NAME.search(k) and v and len(v.strip()) >= _MIN_SECRET_CHARS}
+    secrets.update(key.strip() for key in os.getenv("FIRECRAWL_API_KEY", "").split(",")
+                   if len(key.strip()) >= _MIN_SECRET_CHARS)
+    values = tuple(sorted(secrets, key=len, reverse=True))
     if _cache is None or _cache[0] != values:
         _cache = (values, re.compile("|".join(map(re.escape, values))) if values else None)
     return _cache[1]

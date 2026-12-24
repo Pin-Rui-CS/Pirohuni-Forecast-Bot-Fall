@@ -433,7 +433,6 @@ async def _fetch_page(url: str, policy: FetchPolicy, *, query: str = "") -> Fetc
             FirecrawlCreditError,
             firecrawl_exhausted,
             firecrawl_scrape_page,
-            mark_firecrawl_exhausted,
         )
 
         if firecrawl_exhausted():
@@ -442,7 +441,6 @@ async def _fetch_page(url: str, policy: FetchPolicy, *, query: str = "") -> Fetc
             content, html = await firecrawl_scrape_page(
                 url, timeout, priority=policy.firecrawl_priority, raw_html=policy.raw_html, **kwargs)
         except FirecrawlCreditError as exc:
-            mark_firecrawl_exhausted()
             errors.append(f"{engine}: {exc}")
             logger.warning("Firecrawl exhausted (credits/auth) on %s — falling back to "
                            "Crawl4AI for the rest of this run: %s", url, exc)

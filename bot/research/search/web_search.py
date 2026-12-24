@@ -51,6 +51,7 @@ from bot.research.search.search_common import (
     _record_ranked_url_groups,
     exclude_social_results,
 )
+from bot.scrapers.firecrawl_client import firecrawl_exhausted
 from bot.trace import research_trace, source_ledger
 from bot.utils import display_source_date
 
@@ -99,6 +100,8 @@ class WebSearchFailed(RuntimeError):
 
 def is_exhausting_error(text: str | None, engine_label: str = "") -> bool:
     """True when an engine's error will not recover this run."""
+    if engine_label == firecrawl_research.ENGINE.label:
+        return firecrawl_exhausted()
     lowered = str(text or "").lower()
     # SerpAPI answers 429 when the plan's searches are used up. On 2026-10-05 it
     # did so for every question, each time costing 40-120 s before Tavily took

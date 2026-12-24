@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 
-from bot.config import FIRECRAWL_API_KEY, FIRECRAWL_SEARCH_TBS
+from bot.config import FIRECRAWL_SEARCH_TBS
 from bot.research.search import query_settings
 from bot.research.search.search_common import (
     SearchEngine,
@@ -17,6 +17,7 @@ from bot.research.search.search_common import (
     _limited_gather,
     dedupe_hits,
 )
+from bot.scrapers.firecrawl_client import post_firecrawl
 
 
 logger = logging.getLogger(__name__)
@@ -48,10 +49,6 @@ async def fetch_firecrawl_search_results(
     reason: str = "firecrawl research",
 ) -> list[SearchHit]:
     """Fetch and deduplicate search results from Firecrawl without scraping content."""
-    api_key = api_key or FIRECRAWL_API_KEY
-    if not api_key:
-        raise ValueError("Missing FIRECRAWL_API_KEY for Firecrawl search research.")
-
     firecrawl_sources = tuple(sources or DEFAULT_FIRECRAWL_SEARCH_SOURCES)
     per_source_limit = _per_source_limit(total_results_per_query, firecrawl_sources)
     # Debug accounting: one Firecrawl /v2/search request fires per query. Log the
@@ -88,7 +85,7 @@ async def fetch_firecrawl_search_results(
 async def _gather_firecrawl_queries(
     client: httpx.AsyncClient,
     queries: list[str],
-    api_key: str,
+    api_key: str | None,
     per_source_limit: int,
     sources: tuple[str, ...],
     tbs: str,
@@ -104,18 +101,7 @@ async def _gather_firecrawl_queries(
         # The query's own settings (query_settings) override the defaults.
         payload.update(request_settings(query)[0])
 
-        response = await client.post(
-            FIRECRAWL_SEARCH_URL,
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-        )
-        response.raise_for_status()
-        response_payload = response.json()
-        if not isinstance(response_payload, dict):
-            raise ValueError(f"Firecrawl response for query {query!r} was not a JSON object.")
+        response_payload = await post_firecrawl(client, FIRECRAWL_SEARCH_URL, payload, api_key=api_key)
         if response_payload.get("success") is False:
             error = response_payload.get("error") or response_payload.get("message") or response_payload
             raise ValueError(f"Firecrawl error for query {query!r}: {error}")
