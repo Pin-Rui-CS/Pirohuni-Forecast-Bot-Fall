@@ -7,6 +7,7 @@ import os
 import re
 from typing import Any
 
+from bot.trace import redact
 from bot.utils import _json_default
 from bot.paths import REPO_ROOT
 
@@ -45,7 +46,7 @@ class QuestionArtifacts:
     def _write(self, filename: str, content: str) -> str:
         path = os.path.join(self.dir, filename)
         with open(path, "w", encoding="utf-8") as f:
-            f.write(content)
+            f.write(redact.scrub(content))          # no key in a run file (bot/trace/redact.py)
         logger.info("[artifact saved] %s", path)
         return path
 
@@ -143,7 +144,7 @@ class QuestionArtifacts:
         # (publish_runs.py --watch) reads this file while the run is going.
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(record, f, indent=2, default=_json_default)
+            f.write(redact.scrub(json.dumps(record, indent=2, default=_json_default)))
         os.replace(tmp, path)
         logger.info("[artifact saved] %s", path)
         return path

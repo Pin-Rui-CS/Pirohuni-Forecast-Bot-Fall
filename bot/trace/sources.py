@@ -33,7 +33,7 @@ import os
 import threading
 from contextvars import ContextVar
 
-from bot.trace import context
+from bot.trace import context, redact
 
 logger = logging.getLogger(__name__)
 
@@ -93,7 +93,8 @@ def record(kind: str, target: str, content: str | None, *, status: str = "ok", m
         trace_dir = context.ACTIVE.get()
         if not trace_dir:
             return None
-        text = content or ""
+        text = redact.scrub(content or "")
+        target = redact.scrub(str(target))
         original_chars = len(text)
         cut = original_chars > _body_cap()
         if cut:
@@ -126,7 +127,7 @@ def record(kind: str, target: str, content: str | None, *, status: str = "ok", m
                "hash": digest or None, "file": f"sources/{digest}.{ext}" if stored and digest else None,
                "content_type": content_type or None, "meta": meta or {}}
         with _LOCK, open(os.path.join(trace_dir, "sources.jsonl"), "a", encoding="utf-8") as f:
-            f.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+            f.write(redact.scrub(json.dumps(row, ensure_ascii=False, default=str)) + "\n")
         return snap_id
     except Exception as exc:  # noqa: BLE001 - recording must never fail a run
         logger.debug("sources.record failed: %s", exc)

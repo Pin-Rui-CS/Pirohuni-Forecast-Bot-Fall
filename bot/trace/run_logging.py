@@ -4,6 +4,8 @@ import logging
 import os
 import sys
 
+from bot.trace.redact import ScrubFilter
+
 _NOISY_LOGGERS = (
     "crawl4ai",
     "httpx",
@@ -73,6 +75,7 @@ def setup_run_logging(log_file_path: str | None = None) -> None:
         console = logging.StreamHandler(sys.stdout)
         console.setLevel(logging.INFO)
         console.setFormatter(logging.Formatter("%(message)s"))
+        console.addFilter(ScrubFilter())          # keys never reach a log (bot/trace/redact.py)
         root.addHandler(console)
         _CONFIGURED = True
 
@@ -82,6 +85,7 @@ def setup_run_logging(log_file_path: str | None = None) -> None:
             file_handler = logging.FileHandler(resolved, encoding="utf-8")
             file_handler.setLevel(logging.DEBUG)
             file_handler.addFilter(_ProjectDebugOnlyFilter())
+            file_handler.addFilter(ScrubFilter())
             file_handler.setFormatter(
                 logging.Formatter("%(asctime)s %(levelname)s %(name)s | %(message)s")
             )

@@ -38,7 +38,7 @@ import re
 import threading
 from typing import Any
 
-from bot.trace import call_log, context
+from bot.trace import call_log, context, redact
 
 logger = logging.getLogger(__name__)
 
@@ -252,6 +252,7 @@ def emit(
             text, ext = payload, "md"
         else:
             text, ext = json.dumps(payload, indent=2, default=str), "json"
+        text = redact.scrub(text)          # no key reaches a saved file (bot/trace/redact.py)
         original_chars = len(text)
         if original_chars > _MAX_PAYLOAD_CHARS:
             text = text[:_MAX_PAYLOAD_CHARS] + _TRUNCATION_MARKER.format(
@@ -280,13 +281,13 @@ def emit(
         }
         with open(os.path.join(trace_dir, filename), "w", encoding="utf-8") as f:
             f.write(text)
-        jsonl_line = json.dumps(event, ensure_ascii=False, default=str)
+        jsonl_line = redact.scrub(json.dumps(event, ensure_ascii=False, default=str))
         with _LOCK:
             state = _STATE.get(trace_dir)
             if state is None:
                 return
             # Keep the (capped) payload in memory for the renderer.
-            state["events"].append({**event, "_payload": text})
+            state["events"].append({**json.loads(jsonl_line), "_payload": text})   # scrubbed copy
             with open(os.path.join(trace_dir, "trace.jsonl"), "a", encoding="utf-8") as f:
                 f.write(jsonl_line + "\n")
     except Exception as exc:  # noqa: BLE001 - tracing must never fail a run
@@ -324,7 +325,7 @@ def _build_lineage_block(trace_dir, seq, stage, label, reads, writes, cuts, inpu
     if duration_s is not None:
         block["duration_s"] = round(float(duration_s), 2)
     if input_ is not None:
-        text = input_ if isinstance(input_, str) else json.dumps(input_, indent=2, default=str)
+        text = redact.scrub(input_ if isinstance(input_, str) else json.dumps(input_, indent=2, default=str))
         name = f"{seq:03d}_{_slug(stage)}_{_slug(label)}_input.md"
         with open(os.path.join(trace_dir, name), "w", encoding="utf-8") as f:
             f.write(text[:_MAX_PAYLOAD_CHARS])
@@ -359,7 +360,7 @@ def finalize() -> None:
         if state is None or not state["events"]:
             return
         question_dir = os.path.dirname(trace_dir)
-        rendered = _render_evolution(state["events"], trace_dir)
+        rendered = redact.scrub(_render_evolution(state["events"], trace_dir))
         path = os.path.join(question_dir, "evolution.md")
         with open(path, "w", encoding="utf-8") as f:
             f.write(rendered)
