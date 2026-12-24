@@ -20,7 +20,14 @@ MAX_PDF_BYTES = 25 * 1024 * 1024
 # scanned/image-only PDF, which must fail loudly instead of feeding the
 # pipeline an empty-but-ok scrape.
 MIN_TEXT_CHARS = 200
-PARSE_TIMEOUT_SECONDS = 120.0
+# Markdown with tables (pymupdf4llm) is slow on a long file: the 2026-12-20 NDAA bill
+# (thousands of pages) ran past the 120 s parse limit, the reader failed, and the
+# Fetcher sent the PDF to Firecrawl, which billed ~4,100 credits. So pymupdf4llm reads
+# pages in batches while MARKDOWN_SECONDS lasts; the pages after that are read as plain
+# text with PyMuPDF (hundreds of pages a second). Every page is still read.
+MARKDOWN_SECONDS = 60.0
+MARKDOWN_BATCH_PAGES = 20
+PARSE_TIMEOUT_SECONDS = 600.0
 
 
 class PdfAdapter(UrlAdapter):
@@ -137,23 +144,11 @@ def pdf_bytes_to_markdown(data: bytes) -> tuple[str, dict]:
     pictures = 0
     extractor = "pymupdf4llm"
     try:
-        import pymupdf4llm
-
-        chunks = pymupdf4llm.to_markdown(
-            doc, pages=list(range(parsed_pages)), show_progress=False, page_chunks=True
-        )
-        parts = []
-        for number, chunk in enumerate(chunks):
-            parts.append(chunk["text"])
-            page_number = int((chunk.get("metadata") or {}).get("page_number") or number + 1)
-            try:
-                markers = picture_markers(doc[page_number - 1], chunk.get("page_boxes"))
-            except Exception:  # noqa: BLE001 - a marker must never cost the page's text
-                markers = []
-            pictures += len(markers)
-            if markers:
-                parts.append("\n" + "\n".join(markers) + "\n\n")
+        parts, markdown_pages, pictures = _read_pages(doc, parsed_pages)
         markdown = "".join(parts)
+        if markdown_pages < parsed_pages:
+            extractor = (f"pymupdf4llm (pages 1-{markdown_pages}) + PyMuPDF plain text "
+                         f"(pages {markdown_pages + 1}-{parsed_pages})") if markdown_pages else "PyMuPDF plain text"
     except Exception:
         markdown = ""
     finally:
@@ -174,6 +169,51 @@ def pdf_bytes_to_markdown(data: bytes) -> tuple[str, dict]:
         "extractor": extractor,
         "pictures": pictures,
     }
+
+
+def _read_pages(doc, page_count: int, markdown_seconds: float | None = None) -> tuple[list[str], int, int]:
+    """(text parts, pages read as markdown, pictures). Markdown in batches while the
+    time lasts, then plain text for the rest; a batch that fails is read as plain text."""
+    import time
+
+    budget = MARKDOWN_SECONDS if markdown_seconds is None else markdown_seconds
+    start = time.monotonic()
+    parts: list[str] = []
+    pictures = 0
+    page = 0
+    try:
+        import pymupdf4llm
+    except Exception:  # noqa: BLE001 - plain text for every page
+        pymupdf4llm = None
+    while pymupdf4llm is not None and page < page_count and time.monotonic() - start < budget:
+        batch = list(range(page, min(page + MARKDOWN_BATCH_PAGES, page_count)))
+        try:
+            chunks = pymupdf4llm.to_markdown(doc, pages=batch, show_progress=False, page_chunks=True)
+        except Exception:  # noqa: BLE001 - this batch and the rest as plain text
+            break
+        for offset, chunk in enumerate(chunks):
+            parts.append(chunk["text"])
+            number = int((chunk.get("metadata") or {}).get("page_number") or batch[offset] + 1)
+            try:
+                markers = picture_markers(doc[number - 1], chunk.get("page_boxes"))
+            except Exception:  # noqa: BLE001 - a marker must never cost the page's text
+                markers = []
+            pictures += len(markers)
+            if markers:
+                parts.append("\n" + "\n".join(markers) + "\n\n")
+        page = batch[-1] + 1
+    markdown_pages = page
+    for number in range(page, page_count):
+        text = doc[number].get_text("text")
+        parts.append(f"\n\n## Page {number + 1}\n\n{text}")
+        try:
+            markers = picture_markers(doc[number], None)
+        except Exception:  # noqa: BLE001
+            markers = []
+        pictures += len(markers)
+        if markers:
+            parts.append("\n" + "\n".join(markers) + "\n")
+    return parts, markdown_pages, pictures
 
 
 # A picture smaller than this (points; a page is 612 x 792) is a logo or an

@@ -236,8 +236,8 @@ async def fetch_page(url: str, policy: FetchPolicy, *, query: str = "") -> Fetch
 
 async def _served_pdf(url: str, engines_tried: list[str], errors: list[str]) -> FetchedPage | None:
     """The page read by the free PDF reader when the server says it is a PDF;
-    None otherwise, or when reading it failed (the generic rungs follow, as
-    for a ".pdf" address whose reader failed)."""
+    None when it is not a PDF; a failed page when it is one and reading failed
+    (no other rung reads a PDF for free, and Firecrawl bills it per page)."""
     from bot.scrapers.adapters.Pdf import PdfAdapter, download_if_pdf
     from bot.scrapers.crawler.crawl import record_scrape_content
 
@@ -248,12 +248,13 @@ async def _served_pdf(url: str, engines_tried: list[str], errors: list[str]) -> 
         result = await PdfAdapter().from_bytes(url, data)
     except HardLimitExceededError:
         raise
-    except Exception as exc:  # noqa: BLE001 - fall through to the generic rungs
+    except Exception as exc:  # noqa: BLE001 - recorded as this page's failure
         logger.warning("[adapter] pdf (by content type) failed for %s: %s: %s",
                        url, type(exc).__name__, exc)
         engines_tried.append("adapter:pdf")
         errors.append(f"adapter:pdf: {type(exc).__name__}: {exc}")
-        return None
+        return FetchedPage(url, False, "adapter:pdf",
+                           error=f"PDF reader failed ({type(exc).__name__}: {exc}); PDFs are not sent to Firecrawl")
     logger.info("[adapter] pdf handling %s (served as a PDF)", url)
     record_scrape_content(url, result.content)
     return FetchedPage(url, True, "adapter:pdf", content=result.content)
@@ -399,10 +400,16 @@ async def _fetch_page(url: str, policy: FetchPolicy, *, query: str = "") -> Fetc
             raise
         except Exception as exc:  # noqa: BLE001 - fall through to the generic rungs
             adapter_error = f"{type(exc).__name__}: {exc}"
-        logger.warning("[adapter] %s failed for %s (%s); falling back to generic scraping.",
-                       adapter.name, url, adapter_error)
         engines_tried.append(f"adapter:{adapter.name}")
         errors.append(f"adapter:{adapter.name}: {adapter_error}")
+        if adapter.name == "pdf":
+            # No other rung reads a PDF for free: the browser rungs see no page, and
+            # Firecrawl bills per PDF page (Q47476: ~4,100 credits for one bill).
+            logger.warning("[adapter] pdf failed for %s (%s); not sent to Firecrawl.", url, adapter_error)
+            return FetchedPage(url, False, "adapter:pdf",
+                               error=f"PDF reader failed ({adapter_error}); PDFs are not sent to Firecrawl")
+        logger.warning("[adapter] %s failed for %s (%s); falling back to generic scraping.",
+                       adapter.name, url, adapter_error)
     else:
         # A PDF at an address without ".pdf" (fda.gov/media/<id>/download): the
         # server's headers say so, and it goes to the free PDF reader rather
@@ -411,7 +418,7 @@ async def _fetch_page(url: str, policy: FetchPolicy, *, query: str = "") -> Fetc
         # headers are read.
         page = await _served_pdf(url, engines_tried, errors)
         if page is not None:
-            return page
+            return page          # read, or a PDF the reader could not read
         # 1b. API step.
         page = await _api_step(url, query, engines_tried, errors)
         if page is not None:

@@ -198,6 +198,12 @@ def _retry_after_seconds(response: httpx.Response) -> float:
         return 2.0
 
 
+def _is_pdf_address(url: str) -> bool:
+    from urllib.parse import urlparse
+
+    return urlparse(url).path.lower().endswith(".pdf")
+
+
 async def _post_scrape(payload: dict, timeout: int) -> httpx.Response:
     # Give the HTTP client a little headroom over Firecrawl's own page timeout.
     async with httpx.AsyncClient(timeout=max(1, int(timeout)) + 15) as client:
@@ -263,6 +269,11 @@ async def firecrawl_scrape_page(
     if not FIRECRAWL_API_KEY:
         raise FirecrawlCreditError("Missing FIRECRAWL_API_KEY for Firecrawl scraping.")
 
+    if _is_pdf_address(url):
+        # Firecrawl bills a PDF per page and the cost is known only afterwards, so a
+        # per-question cap cannot stop it (Q47476, 2026-12-20: one bill, ~4,100
+        # credits, the account emptied). PDFs are read by the free PDF reader.
+        raise FirecrawlBudgetExceededError(f"PDF not sent to Firecrawl (billed per page): {url}")
     scope = _current_scope()
     if not _try_charge(scope, priority):
         raise FirecrawlBudgetExceededError(
