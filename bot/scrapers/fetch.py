@@ -236,29 +236,42 @@ async def fetch_page(url: str, policy: FetchPolicy, *, query: str = "") -> Fetch
 
 async def _served_pdf(url: str, engines_tried: list[str], errors: list[str]) -> FetchedPage | None:
     """The page read by the free PDF reader when the server says it is a PDF;
-    None when it is not a PDF; a failed page when it is one and reading failed
-    (no other rung reads a PDF for free, and Firecrawl bills it per page)."""
-    from bot.scrapers.adapters.Pdf import PdfAdapter, download_if_pdf
+    None when it is not a PDF, or when the check could not reach the server
+    (nothing says it is a PDF, so the other rungs try it); a failed page when
+    the server said PDF and reading failed (no other rung reads a PDF for free,
+    and Firecrawl bills it per page). Q47501 (2026-12-25): a slow server timed
+    out the check on 31 ordinary pages, and all of them were dropped as PDFs."""
+    from bot.scrapers.adapters.Pdf import PdfAdapter, ServedPdfError, download_if_pdf
     from bot.scrapers.crawler.crawl import record_scrape_content
 
-    try:
-        data = await download_if_pdf(url, timeout=_PDF_CHECK_TIMEOUT_SECONDS)
-        if data is None:
-            return None
-        result = await PdfAdapter().from_bytes(url, data)
-    except HardLimitExceededError:
-        raise
-    except Exception as exc:  # noqa: BLE001 - recorded as this page's failure
+    def failed(exc: Exception) -> FetchedPage:
         logger.warning("[adapter] pdf (by content type) failed for %s: %s: %s",
                        url, type(exc).__name__, exc)
         engines_tried.append("adapter:pdf")
         errors.append(f"adapter:pdf: {type(exc).__name__}: {exc}")
         return FetchedPage(url, False, "adapter:pdf",
                            error=f"PDF reader failed ({type(exc).__name__}: {exc}); PDFs are not sent to Firecrawl")
+
+    try:
+        data = await download_if_pdf(url, timeout=_PDF_CHECK_TIMEOUT_SECONDS)
+    except HardLimitExceededError:
+        raise
+    except ServedPdfError as exc:
+        return failed(exc)
+    except Exception as exc:  # noqa: BLE001 - not known to be a PDF: next rungs
+        logger.info("[adapter] pdf check could not reach %s: %s: %s", url, type(exc).__name__, exc)
+        return None
+    if data is None:
+        return None
+    try:
+        result = await PdfAdapter().from_bytes(url, data)
+    except HardLimitExceededError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - recorded as this page's failure
+        return failed(exc)
     logger.info("[adapter] pdf handling %s (served as a PDF)", url)
     record_scrape_content(url, result.content)
     return FetchedPage(url, True, "adapter:pdf", content=result.content)
-
 
 ENGINE_API = "api"
 ENGINE_API_CALLER = "api-caller"

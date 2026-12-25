@@ -95,12 +95,22 @@ async def download_if_pdf(url: str, timeout: float) -> bytes | None:
     at such an address went to Firecrawl, which billed 135 credits for its
     pages against a 25-credit question budget, and every later page of the
     question lost Firecrawl.
+
+    Raises ServedPdfError when the headers said PDF but the file could not be
+    downloaded; any other error means it is not known to be a PDF.
     """
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
         async with client.stream("GET", url, headers=_HEADERS) as response:
             if response.status_code >= 400 or not served_as_pdf(response.headers):
                 return None
-            return await _read_body(response)
+            try:
+                return await _read_body(response)
+            except Exception as exc:  # noqa: BLE001 - known PDF, download failed
+                raise ServedPdfError(f"{type(exc).__name__}: {exc}") from exc
+
+
+class ServedPdfError(Exception):
+    """The server said the file is a PDF, but it could not be downloaded."""
 
 
 def served_as_pdf(headers) -> bool:
