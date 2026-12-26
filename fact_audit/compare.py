@@ -16,7 +16,6 @@ Each fact followed (follow.py) is one unit: its text, its position, its key
 from __future__ import annotations
 
 import json
-import os
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from itertools import combinations
@@ -113,12 +112,6 @@ def summary(units_of: dict[str, list[Unit]], marks_by_model: dict[str, list[dict
 
 def rows(items) -> list[dict]:
     return [asdict(i) for i in items]
-
-
-def model_dirs(audit_dir: str) -> dict[str, str]:
-    """{model folder name: path} for every model folder holding marks.jsonl."""
-    return {name: os.path.join(audit_dir, name) for name in sorted(os.listdir(audit_dir))
-            if os.path.isfile(os.path.join(audit_dir, name, "marks.jsonl"))}
 
 
 def load_marks(path: str) -> list[dict]:

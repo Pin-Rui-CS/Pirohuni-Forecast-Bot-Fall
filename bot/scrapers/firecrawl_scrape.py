@@ -91,13 +91,6 @@ def release_resolution_reserve(scope: str | None = None) -> None:
         _reserve_released.add(scope)
 
 
-def firecrawl_budget_allows(priority: bool, scope: str | None = None) -> bool:
-    """Peek whether one more scrape fits the budget, without charging."""
-    scope = scope if scope is not None else _current_scope()
-    with _BUDGET_LOCK:
-        return _budget_allows_locked(scope, priority)
-
-
 def _budget_allows_locked(scope: str, priority: bool) -> bool:
     # Caller must hold _BUDGET_LOCK. A disabled resolution scraper will never
     # spend or release its reserve, so it holds no claim.
@@ -174,22 +167,6 @@ async def _post_scrape(payload: dict, timeout: int) -> dict:
             logger.info("Firecrawl rate-limited for %s; retrying once in %.1fs.", payload["url"], delay)
             await asyncio.sleep(delay)
             return await post_firecrawl(client, FIRECRAWL_SCRAPE_URL, payload)
-
-
-async def firecrawl_scrape_markdown(
-    url: str,
-    timeout: int,
-    *,
-    max_age_ms: int = RESOLUTION_MAX_AGE_MS,
-    priority: bool = False,
-    wait_for_ms: int = 0,
-    only_main_content: bool | None = None,
-) -> str:
-    """Scrape one page with Firecrawl's /v2/scrape endpoint; return raw markdown."""
-    markdown, _ = await firecrawl_scrape_page(
-        url, timeout, max_age_ms=max_age_ms, priority=priority, wait_for_ms=wait_for_ms,
-        only_main_content=only_main_content)
-    return markdown
 
 
 async def firecrawl_scrape_page(

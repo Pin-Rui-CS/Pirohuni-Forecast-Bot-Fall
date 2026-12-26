@@ -447,10 +447,6 @@ class MonetaryCostManager:
         return "\n".join(lines)
 
     @classmethod
-    def get_active_cost_managers(cls) -> list[MonetaryCostManager]:
-        return cls._active_managers.get()
-
-    @classmethod
     def would_breach_input_reserve(cls, estimated_input_tokens: float = 0) -> bool:
         """True when optional research work should soft-stop.
 
@@ -632,7 +628,7 @@ def extract_openrouter_native_usage(
     non-BYOK) and the upstream provider bill
     (``usage.cost_details.upstream_inference_cost``, BYOK) so it is correct
     under either billing mode; it requires the request to carry
-    OPENROUTER_USAGE_ACCOUNTING (llm_provider.chat_kwargs sends it).
+    OPENROUTER_USAGE_ACCOUNTING (llm_provider.build_kwargs sends it).
 
     The OpenAI API reports no per-request cost at any endpoint -- the Costs API
     is daily-bucketed and needs an admin key, and the Usage API returns tokens

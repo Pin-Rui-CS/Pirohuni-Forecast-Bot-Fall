@@ -76,10 +76,6 @@ def set_source_context(tool: str, phase: str = "main pass"):
     return _CONTEXT.set((str(tool or "unknown"), str(phase or "main pass")))
 
 
-def reset_source_context(token) -> None:
-    _CONTEXT.reset(token)
-
-
 def current_context() -> tuple[str, str]:
     return _CONTEXT.get()
 

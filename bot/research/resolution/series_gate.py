@@ -515,11 +515,3 @@ def _sorted_table(
     )
 
 
-def count_series_rows(payload: str, content_type: str = "") -> int:
-    """Gate helper: how many usable (period, value) rows does this payload hold?"""
-    table = extract_series(payload, content_type)
-    return len(table) if table else 0
-
-
-def satisfies_gate(payload: str, content_type: str = "") -> bool:
-    return count_series_rows(payload, content_type) >= MIN_SERIES_ROWS

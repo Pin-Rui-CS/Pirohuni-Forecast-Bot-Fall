@@ -36,7 +36,6 @@ marked as such.
 """
 from __future__ import annotations
 
-import json
 import os
 import re
 from collections import Counter, defaultdict
@@ -272,11 +271,6 @@ def count(grps: list[dict], events: list[Event], fate: dict, n_models: int, fetc
 
 def rows(items) -> list[dict]:
     return [asdict(i) for i in items]
-
-
-def read_jsonl(path: str) -> list[dict]:
-    with open(path, encoding="utf-8") as f:
-        return [json.loads(line) for line in f]
 
 
 def _merge(copies: list[dict], fate: dict) -> dict:

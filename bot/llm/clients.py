@@ -82,13 +82,6 @@ def sync_client_for(route: Route):
         return client
 
 
-def reset_clients() -> None:
-    """Drop cached clients. For tests, and after a credential/route change."""
-    _async_clients.clear()
-    with _client_lock:
-        _sync_clients.clear()
-
-
 def sync_chat(label: str, model: str, payload: dict[str, Any]):
     """One blocking chat completion: routed, gated, and cost-accounted.
 

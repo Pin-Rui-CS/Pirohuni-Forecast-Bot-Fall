@@ -34,7 +34,6 @@ import json
 import logging
 import os
 import re
-from urllib.parse import urlsplit
 
 import httpx
 
@@ -501,8 +500,3 @@ def _answer(run: _Run, outcome: loop.Outcome) -> ApiAnswer:
     return ApiAnswer(status, "\n".join(lines), api=run.name, replies=run.replies, turns=outcome.turns,
                      stopped=outcome.stopped, note=note, unbacked=unbacked)
 
-
-def address_of(url: str) -> str:
-    """An address without its query, for log lines."""
-    parts = urlsplit(url)
-    return f"{parts.scheme}://{parts.netloc}{parts.path}"

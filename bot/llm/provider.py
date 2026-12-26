@@ -142,10 +142,6 @@ def api_key() -> str:
     return (os.getenv(name) or "").strip()
 
 
-def api_key_env_var() -> str:
-    return "OPENAI_API_KEY" if is_openai() else "OPENROUTER_API_KEY"
-
-
 def base_url() -> str:
     return OPENAI_BASE_URL if is_openai() else OPENROUTER_BASE_URL
 
@@ -168,31 +164,6 @@ MODEL_TRANSLATION: Final[dict[str, str]] = {
     "openai/gpt-5.6-terra": "gpt-5.6-terra",
     "openai/gpt-5.6-luna": "gpt-5.6-luna",
 }
-
-
-def resolve_model(model: str) -> str:
-    """Map an internal model name onto the active provider's namespace.
-
-    Under OpenRouter this is the identity. Under OpenAI it applies
-    MODEL_TRANSLATION, and falls back to stripping a ``vendor/`` prefix so an
-    unmapped name still produces a plausible OpenAI id rather than a 404 on a
-    slash-containing string.
-    """
-    if not is_openai():
-        return model
-    mapped = MODEL_TRANSLATION.get(model)
-    if mapped is not None:
-        return mapped
-    if "/" in model:
-        stripped = model.split("/")[-1]
-        logger.warning(
-            "No OpenAI translation for model %r; falling back to %r. "
-            "Add it to MODEL_TRANSLATION in llm_provider.py.",
-            model,
-            stripped,
-        )
-        return stripped
-    return model
 
 
 # ---------------------------------------------------------------------------
@@ -287,15 +258,6 @@ def prompt_cache_options_for(resolved_model: str) -> dict[str, Any] | None:
     if not resolved_model.startswith(PROMPT_CACHE_CAPABLE_PREFIXES):
         return None
     return {"mode": "explicit"}
-
-
-def supports_cache_control_breakpoints() -> bool:
-    """Whether Anthropic-style ``cache_control`` content parts are meaningful.
-
-    True only on OpenRouter, which forwards them to providers that understand
-    them. OpenAI has no equivalent in the message body.
-    """
-    return not is_openai()
 
 
 # ---------------------------------------------------------------------------
@@ -402,45 +364,11 @@ def compute_cost_usd(
 
 
 # ---------------------------------------------------------------------------
-# Clients
-# ---------------------------------------------------------------------------
-
-def make_async_client():
-    """AsyncOpenAI pointed at the active provider."""
-    from openai import AsyncOpenAI  # local import: keeps openai an optional dep
-
-    return AsyncOpenAI(base_url=base_url(), api_key=api_key())
-
-
-def make_sync_client():
-    """OpenAI pointed at the active provider."""
-    from openai import OpenAI
-
-    return OpenAI(base_url=base_url(), api_key=api_key())
-
-
-# ---------------------------------------------------------------------------
 # Request adaptation
 # ---------------------------------------------------------------------------
 # Pass as extra_body on OpenRouter so it returns the detailed usage breakdown
 # (completion_tokens_details.reasoning_tokens, cost). OpenAI 400s on it.
 OPENROUTER_USAGE_ACCOUNTING: Final[dict[str, Any]] = {"usage": {"include": True}}
-
-
-def chat_kwargs(resolved_model: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """DEPRECATED. Thin shim over :func:`build_kwargs`; use that instead.
-
-    Kept so the call sites that still resolve a model before shaping its
-    request keep working unchanged. It has to reverse-map the concrete id back
-    to a Route, which only works while no two routes share an id with
-    different policy (``_reverse_index`` logs loudly if that stops being true)
-    -- which is precisely why callers should hand over the INTERNAL name and
-    let ``route_for`` do the work.
-
-    Behavioural equivalence with the pre-route implementation is pinned by
-    ``tests/golden_chat_kwargs.json`` (550 request snapshots).
-    """
-    return build_kwargs(route_for(resolved_model), payload)
 
 
 # ---------------------------------------------------------------------------
@@ -1201,7 +1129,6 @@ def build_kwargs(
 # loop and underneath any rate gate. On a rate-limited endpoint that silently
 # triples the request rate at exactly the moment it must fall. Retry belongs to
 # llm_client, which knows about the gate; the SDK must not have its own.
-
 
 
 # ---------------------------------------------------------------------------

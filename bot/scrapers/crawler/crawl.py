@@ -195,10 +195,6 @@ def set_scrape_dedupe_scope(scope: str) -> object:
     return _SCRAPE_DEDUPE_SCOPE.set(cleaned)
 
 
-def reset_scrape_dedupe_scope(token: object) -> None:
-    _SCRAPE_DEDUPE_SCOPE.reset(token)
-
-
 def get_scrape_dedupe_scope() -> str:
     """Return the dedupe scope active in the current async context."""
 
@@ -216,27 +212,6 @@ def duplicate_scrape_payload(url: str) -> str:
         "Status: already_scraped\n"
         "Duplicate page content omitted."
     )
-
-
-def is_duplicate_scrape_payload(content: str) -> bool:
-    return str(content or "").lstrip().startswith(_DUPLICATE_SCRAPE_MARKER)
-
-
-def reset_scrape_dedupe_registry(scope: str | None = None) -> None:
-    """Clear the process-local scrape registry. Intended for tests/manual runs."""
-
-    with _SCRAPED_URL_LOCK:
-        if scope is None:
-            _SCRAPED_URL_KEYS.clear()
-            _SCRAPED_URL_CONTENT.clear()
-            return
-        prefix = f"{scope}\0"
-        stale_keys = [key for key in _SCRAPED_URL_KEYS if key.startswith(prefix)]
-        for key in stale_keys:
-            _SCRAPED_URL_KEYS.remove(key)
-        stale_content_keys = [key for key in _SCRAPED_URL_CONTENT if key.startswith(prefix)]
-        for key in stale_content_keys:
-            del _SCRAPED_URL_CONTENT[key]
 
 
 # ===========================================================================
