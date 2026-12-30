@@ -23,10 +23,11 @@ information to tell a real miss from a parser that is too narrow.
 from __future__ import annotations
 
 import csv
-import io
 import json
 import re
 from dataclasses import dataclass, field
+
+from bot.csv_text import csv_rows
 
 # A "historical trend" needs enough points to measure dispersion, not just a
 # direction. 100 keeps daily trackers (>3 months) and long annual series while
@@ -353,7 +354,7 @@ def _from_delimited(payload: str) -> SeriesTable | None:
     best: SeriesTable | None = None
     for delimiter in (",", "\t", ";", "|"):
         try:
-            rows = list(csv.reader(io.StringIO(head), delimiter=delimiter))
+            rows = csv_rows(head, delimiter)
         except csv.Error:
             continue
         rows = [r for r in rows if any(c.strip() for c in r)]

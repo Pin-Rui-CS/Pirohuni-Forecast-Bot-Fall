@@ -41,12 +41,12 @@ SECTION_PREFIX = "Specialist Agent"
 LABEL = "specialist-agent"
 MAX_AGENTS = 2
 KINDS = ("table", "quotes")
-MAX_TURNS = int(os.getenv("SPECIALIST_MAX_TURNS", "14"))
-MAX_PAGES = int(os.getenv("SPECIALIST_MAX_PAGES", "15"))
+MAX_TURNS = int(os.getenv("SPECIALIST_MAX_TURNS", "30"))
+MAX_PAGES = int(os.getenv("SPECIALIST_MAX_PAGES", "30"))
 MAX_SEARCHES = int(os.getenv("SPECIALIST_MAX_SEARCHES", "4"))
 MAX_PAID_FETCHES = int(os.getenv("SPECIALIST_MAX_PAID_FETCHES", "3"))
-MAX_QUOTES = 12
-WALL_SECONDS = float(os.getenv("SPECIALIST_TIMEOUT_SECONDS", "1200"))
+MAX_QUOTES = 20
+WALL_SECONDS = float(os.getenv("SPECIALIST_TIMEOUT_SECONDS", "1800"))
 
 
 def enabled() -> bool:

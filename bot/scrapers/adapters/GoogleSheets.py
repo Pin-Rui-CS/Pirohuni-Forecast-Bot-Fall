@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import csv
-import io
 import re
 from urllib.parse import parse_qs
 
 import httpx
 
+from bot.csv_text import csv_rows
 from bot.links import urlparse
 from bot.scrapers.adapters.base import AdapterResult, UrlAdapter
 
@@ -69,7 +68,7 @@ class GoogleSheetsAdapter(UrlAdapter):
         if not text:
             raise ValueError(f"Google Sheets CSV fetch failed on all endpoints ({last_error}).")
 
-        rows = list(csv.reader(io.StringIO(text)))
+        rows = csv_rows(text)
         content, total_rows, kept_rows = _rows_to_markdown(rows)
         metadata = {
             "export_url": export_url,

@@ -42,9 +42,10 @@ from datetime import date
 import hashlib
 import html as html_module
 from html.parser import HTMLParser
-import io
 import json
 import re
+
+from bot.csv_text import csv_rows
 
 NEXT_F = re.compile(r'self\.__next_f\.push\(\[\d+,\s*("(?:[^"\\]|\\.)*")\]\)')
 JSON_SCRIPT = re.compile(
@@ -246,8 +247,12 @@ def _delimited_table(text: str) -> tuple[list[dict], str] | None:
     if not lines[0].count(delimiter):
         return None
     # Parsed as one text so a quoted cell may span lines.
-    parsed = [cells for cells in csv.reader(io.StringIO("\n".join(lines)), delimiter=delimiter)
-              if any(c.strip() for c in cells)]
+    try:
+        parsed = [cells for cells in csv_rows("\n".join(lines), delimiter) if any(c.strip() for c in cells)]
+    except csv.Error:
+        return None
+    if not parsed:
+        return None
     header = [h.strip() for h in parsed[0]]
     if len(header) < 2 or not all(header) or len(set(header)) < len(header):
         return None
