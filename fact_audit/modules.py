@@ -76,6 +76,8 @@ _LABELS = (  # (prefix, module, sub) -- first match wins
     ("apiagent", API, ""),
     ("evidence-plan", PLAN, ""),
     ("artifact-check", ARTIFACT, ""),
+    ("research-draft", ARTIFACT, "draft"),
+    ("research-critic", ARTIFACT, "critic"),
     ("asknews", ASKNEWS, ""),
     ("kalshi/", MARKETS, "Kalshi"),
     ("polymarket/", MARKETS, "Polymarket"),

@@ -22,13 +22,16 @@ resolution scraper calls it directly.
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import logging
 import re
 from dataclasses import dataclass
-from urllib.parse import quote, urlparse
+from urllib.parse import quote
 
 import httpx
+
+from bot.links import urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +94,30 @@ def _html_to_text(html: str) -> str:
         text = re.sub(r"(?s)<[^>]+>", "\n", text)
     lines = [" ".join(line.split()) for line in text.splitlines()]
     return "\n".join(line for line in lines if line)
+
+
+async def _capture_text(response: httpx.Response) -> str:
+    """A capture's readable text: a PDF through the bot's PDF reader, other
+    pages as HTML. "" for a file neither can read (Word, Excel, an image).
+
+    The first bytes decide, not the address: many PDFs have no ".pdf" in it.
+    Until 2026-12-30 every capture was read as HTML, so an archived PDF
+    (Q46829: Camurus's Q3 report) came back as its raw bytes.
+    """
+    from bot.scrapers.adapters import Pdf
+
+    data = response.content
+    start = data.find(b"%PDF-", 0, 1024)
+    if start >= 0:
+        if len(data) > Pdf.MAX_PDF_BYTES:
+            raise ValueError(f"archived PDF too large: {len(data)} bytes (cap {Pdf.MAX_PDF_BYTES})")
+        text, _ = await asyncio.wait_for(asyncio.to_thread(Pdf.pdf_bytes_to_markdown, data[start:]),
+                                         timeout=Pdf.PARSE_TIMEOUT_SECONDS)
+        return text
+    kind = response.headers.get("content-type", "").lower()
+    if b"\x00" in data[:4096] and "utf-16" not in kind and not data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return ""
+    return _html_to_text(response.text)
 
 
 def _spread_indices(count: int, want: int) -> list[int]:
@@ -169,7 +196,7 @@ async def fetch_latest_snapshot_text(
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
             response = await client.get(snapshot_url)
             response.raise_for_status()
-            text = _html_to_text(response.text)
+            text = await _capture_text(response)
     except Exception as exc:
         logger.warning("Wayback latest-snapshot fetch failed for %s: %s", url, exc)
         return None
@@ -263,8 +290,6 @@ async def fetch_update_stamp_history(
     """Every distinct capture of ``url`` (thinned evenly to ``max_captures``),
     each with the "last updated" date the page itself displayed. Oldest first;
     empty on any global failure."""
-    import asyncio
-
     since = (datetime.date.today() - datetime.timedelta(days=months_back * 31)).strftime("%Y%m%d")
     params = {"url": url, "output": "json", "filter": "statuscode:200", "collapse": "digest",
               "fl": "timestamp", "from": since}
@@ -286,6 +311,8 @@ async def fetch_update_stamp_history(
                     except Exception as exc:  # one bad capture never sinks the history
                         logger.debug("Wayback capture %s of %s failed: %s", timestamp, url, exc)
                         return None
+                if b"%PDF-" in page.content[:1024]:
+                    return None   # a file has no "last updated" line, and parsing up to 60 is slow
                 text = " ".join(_html_to_text(page.text).split())
                 return StampObservation(timestamp, find_update_stamp(text))
 
@@ -358,7 +385,7 @@ async def fetch_snapshot_history(
             try:
                 response = await client.get(snapshot_url)
                 response.raise_for_status()
-                text = _html_to_text(response.text)
+                text = await _capture_text(response)
             except Exception as exc:
                 logger.warning(
                     "Wayback snapshot fetch failed for %s @ %s: %s", url, timestamp, exc

@@ -172,6 +172,9 @@ class TableStore:
         self.items: list[str] = []
         self.item_quotes: dict[int, list[int]] = {}
         self.item_not_found: dict[int, str] = {}
+        # What the answer check said of an item's quotes: (the quotes it read,
+        # verdict, why). Stale once another quote is tied to the item.
+        self.item_checks: dict[int, tuple[tuple[int, ...], str, str]] = {}
         # Every change to a table's definition during the run, in order.
         self.changes: list[str] = []
 
@@ -346,35 +349,84 @@ class TableStore:
     def items_list(self) -> str:
         return "\n".join(f"  {n}. {item}" for n, item in enumerate(self.items, 1))
 
+    def item_state(self, n: int) -> tuple[str, str]:
+        """(state, why) of one item: "found", "partly", "not found", "unchecked"
+        (quotes kept, nothing said about them) or "open". The answer check
+        decides; without a verdict the agent's own "not found" does. Until
+        2026-12-29 any quote made an item "found" and the agent's "not found"
+        for it was dropped: 14 of 36 sampled "found" items had only background."""
+        account = self.item_not_found.get(n, "")
+        if not self.item_quotes.get(n):
+            return ("not found", account) if account else ("open", "")
+        read, verdict, why = self.item_checks.get(n, ((), "", ""))
+        if verdict and read == tuple(self.item_quotes[n]):
+            return verdict, why
+        return ("not found", account) if account else ("unchecked", "")
+
     def open_items(self) -> list[int]:
-        """Items with no kept quote and no account of why none was found."""
+        """Items still to be found, with no account of why they were not: no
+        kept quote, or only quotes the answer check says do not answer."""
         return [n for n in range(1, len(self.items) + 1)
-                if not self.item_quotes.get(n) and n not in self.item_not_found]
+                if n not in self.item_not_found and self.item_state(n)[0] in ("open", "not found")]
+
+    def unchecked_items(self) -> list[int]:
+        """Items whose quotes the answer check has not read as they stand now."""
+        return [n for n, quotes in sorted(self.item_quotes.items())
+                if quotes and self.item_checks.get(n, ((), "", ""))[0] != tuple(quotes)]
+
+    def item_passages(self, n: int) -> list[tuple[str, str]]:
+        return [self.notes[i] for i in self.item_quotes.get(n, [])]
+
+    def set_check(self, n: int, read: tuple[int, ...], verdict: str, why: str) -> None:
+        self.item_checks[n] = (read, verdict, why)
 
     def items_status(self) -> str:
         if not self.items:
             return ""
         parts = []
         for n, item in enumerate(self.items, 1):
-            if self.item_quotes.get(n):
-                parts.append(f"{n} found ({len(self.item_quotes[n])} quote(s))")
-            elif n in self.item_not_found:
-                parts.append(f"{n} not found")
-            else:
+            state, why = self.item_state(n)
+            count = len(self.item_quotes.get(n, []))
+            if state == "open":
                 parts.append(f"{n} OPEN ({item})")
+            elif state == "not found" and n not in self.item_not_found:
+                parts.append(f"{n} STILL OPEN ({item}): the {count} quote(s) kept do not answer it -- {why}")
+            elif state == "partly":
+                parts.append(f"{n} partly found ({count} quote(s)); missing: {why}")
+            elif state == "not found":
+                parts.append(f"{n} not found")
+            elif state == "unchecked":
+                parts.append(f"{n} has {count} quote(s), not checked to answer it")
+            else:
+                parts.append(f"{n} found ({count} quote(s))")
         return "Items: " + "; ".join(parts)
 
+    def items_report(self) -> str:
+        """Each item with its state, for the readers of the section."""
+        lines = []
+        for n, item in enumerate(self.items, 1):
+            state, why = self.item_state(n)
+            quotes = ", ".join(f"Q{i + 1}" for i in self.item_quotes.get(n, []))
+            account = self.item_not_found.get(n, "")
+            if state in ("open", "not found"):
+                line = "NOT FOUND" + (f" -- {account or why}" if account or why else " (no account given)")
+                line += f" (related passages, which do not answer it: {quotes})" if quotes else ""
+            else:
+                line = {"found": "found", "partly": "PARTLY FOUND", "unchecked": "quotes kept, not checked "
+                        "to answer it"}[state] + f" -- {quotes}" + (f"; missing: {why}" if state == "partly" and why else "")
+                line += f"; the agent's own note: {account}" if account else ""
+            lines.append(f"- {n}. {item}: {line}")
+        return "\n".join(lines)
+
     def note_not_found(self, accounts) -> None:
-        """{"2": "what was tried"}: an item looked for and not found."""
+        """{"2": "what was tried"}: an item looked for and not found. Kept
+        beside any quotes the item has: they may be only background."""
         if not isinstance(accounts, dict):
             return
         for key, text in accounts.items():
-            try:
-                n = int(str(key).strip().lstrip("#"))
-            except ValueError:
-                continue
+            n = _item_number(key, len(self.items))
             text = " ".join(str(text or "").split())
-            if 1 <= n <= len(self.items) and text and not self.item_quotes.get(n):
+            if n and text:
                 self.item_not_found[n] = text
 
     def add_quotes(self, items: list) -> str:
@@ -396,6 +448,7 @@ class TableStore:
             if existing is not None:
                 if tied and existing not in self.item_quotes.setdefault(tied, []):
                     self.item_quotes[tied].append(existing)
+                    self.item_not_found.pop(tied, None)
                 continue
             if len(quote) < MIN_NOTE_QUOTE_CHARS:
                 why = f"too short ({len(quote)} chars; copy at least {MIN_NOTE_QUOTE_CHARS}, the whole sentence)"
@@ -413,9 +466,8 @@ class TableStore:
                 continue
             self.rejected += 1
             out.append(f"- rejected: {why}: {quote!r}")
-        status = self.items_status()
-        return "\n".join([f"Quotes kept: {kept} (now {len(self.notes)} of {self.max_notes})."] + out
-                         + ([status] if status else []))
+        # The items' state follows in the turn's status line, after the answer check.
+        return "\n".join([f"Quotes kept: {kept} (now {len(self.notes)} of {self.max_notes})."] + out)
 
     # -- what the run reports -------------------------------------------------
 
@@ -481,15 +533,7 @@ class TableStore:
                          + "\n".join((f"- Q{i}. " if self.items else "- ") + f"\"{quote}\" ({url})"
                                      for i, (quote, url) in enumerate(self.notes, 1)))
         if self.items and parts:
-            lines = []
-            for n, item in enumerate(self.items, 1):
-                if self.item_quotes.get(n):
-                    lines.append(f"- {n}. {item}: found -- " + ", ".join(f"Q{i + 1}" for i in self.item_quotes[n]))
-                elif n in self.item_not_found:
-                    lines.append(f"- {n}. {item}: NOT FOUND -- {self.item_not_found[n]}")
-                else:
-                    lines.append(f"- {n}. {item}: NOT FOUND (no account given)")
-            parts.append("### The task's items\n" + "\n".join(lines))
+            parts.append("### The task's items\n" + self.items_report())
         if not parts:
             return ""
         if self.could_not_find:

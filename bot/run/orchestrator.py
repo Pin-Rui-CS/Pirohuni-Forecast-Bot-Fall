@@ -240,6 +240,7 @@ async def forecast_individual_question(
             question_type=question_type or "",
             # Enables the same-calendar-window block in a measured series.
             target_date=question_details.get("scheduled_resolve_time") or "",
+            options=question_details.get("options") or None,
         )
         research_seconds = time.monotonic() - question_started
         artifacts.save_research(

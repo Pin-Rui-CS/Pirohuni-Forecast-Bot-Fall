@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import re
-from urllib.parse import urlparse
 
 import httpx
 
+from bot.links import urlparse
 from bot.scrapers.adapters.base import AdapterResult, UrlAdapter
 
 

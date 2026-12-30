@@ -25,7 +25,9 @@ import sys
 from contextvars import ContextVar
 from pathlib import Path
 from threading import Lock
-from urllib.parse import urlparse, urlsplit, urlunsplit
+from urllib.parse import urlunsplit
+
+from bot.links import urlparse, urlsplit
 
 # Keep Crawl4AI/Playwright text handling sane on Windows terminals.
 os.environ.setdefault("PYTHONUTF8", "1")

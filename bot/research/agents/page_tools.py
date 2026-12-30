@@ -17,10 +17,10 @@ from __future__ import annotations
 from datetime import date
 import logging
 import re
-from urllib.parse import urljoin, urlsplit
 
 import httpx
 
+from bot.links import urljoin, urlsplit
 from bot.research.agents import image_reader
 from bot.research.agents.api_agent import api_list
 from bot.research.agents.api_caller import (

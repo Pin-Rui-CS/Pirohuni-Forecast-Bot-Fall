@@ -6,8 +6,9 @@ import json
 import logging
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlunsplit
 
+from bot.links import urlsplit
 from bot.trace import source_ledger
 
 logger = logging.getLogger(__name__)
@@ -295,6 +296,8 @@ def _strip_tracking_params(query: str) -> str:
 
 def _canonical_link(link: str) -> str:
     parts = urlsplit(link.strip())
+    if not parts.netloc:  # malformed: two such links are not the same page
+        return link.strip()
     return urlunsplit(
         (
             parts.scheme.lower(),

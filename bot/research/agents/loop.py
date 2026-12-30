@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+import inspect
 import json
 import logging
 import time
@@ -18,15 +19,15 @@ from typing import Any, Awaitable, Callable
 from bot.config import llm_rate_limiter
 from bot.llm import provider as llm_provider
 from bot.llm import qwen_ladder, soclaas_models
-from bot.llm.cost_manager import MonetaryCostManager
+from bot.llm.cost_manager import HardLimitExceededError, MonetaryCostManager
 from bot.trace import research_trace
 
 logger = logging.getLogger(__name__)
 
 # The conversation goes to the model whole, every turn. Until 2026-12-17 tool
 # results older than the newest were cut to 3,000 chars once it passed 300,000
-# chars, for Qwen 3.8's context; Qwen holds 262,144 tokens (about 900,000
-# chars), DeepSeek, MiniMax and GLM 1,048,576 (SoCLaaS /v1/models).
+# chars, for Qwen 3.8's context; GLM 5.4 holds 262,144 tokens (about 900,000
+# chars), the rest of the chain 1,048,576 (SoCLaaS /v1/models).
 
 Handler = Callable[[dict], Awaitable[str]]
 
@@ -82,7 +83,7 @@ async def run(*, system: str, handlers: dict[str, Handler], label: str, trace_st
               meta: Callable[[], dict] | None = None,
               status_line: Callable[[], str] | None = None,
               opening: str = "",
-              check_final: Callable[[dict], str] | None = None) -> Outcome:
+              check_final: Callable[[dict], Awaitable[str] | str] | None = None) -> Outcome:
     """Run the loop. ``handlers`` maps an action name to its coroutine; "final"
     needs none. ``meta()`` adds fields to each turn's trace record, and
     ``status_line()`` a line appended to every tool result (budgets left).
@@ -94,7 +95,9 @@ async def run(*, system: str, handlers: dict[str, Handler], label: str, trace_st
 
     A turn limit, the wall clock or a SoCLaaS failure ends the run with
     ``final`` None; the caller decides what it can still report. A hard cost
-    limit (HardLimitExceededError) is never swallowed.
+    limit (HardLimitExceededError) is never swallowed. Any other error inside
+    an action is logged and told to the model, which goes on: on 2026-12-29
+    one malformed link ended an agent and lost what it had found.
     """
     route = soclaas_route()
     messages = [{"role": "system", "content": system},
@@ -122,13 +125,22 @@ async def run(*, system: str, handlers: dict[str, Handler], label: str, trace_st
                     objection = ""
                     if kind == "final" and check_final is not None and not objected and turn < max_turns:
                         objection = check_final(action)
+                        if inspect.isawaitable(objection):
+                            objection = await objection
                     if objection:
                         objected = True
                         result = objection
                     elif kind == "final":
                         final, result = action, ""
                     elif kind in handlers:
-                        result = await handlers[kind](action)
+                        try:
+                            result = await handlers[kind](action)
+                        except (HardLimitExceededError, TimeoutError, qwen_ladder.QwenLadderFailed):
+                            raise
+                        except Exception as exc:  # noqa: BLE001 - one failed step must not end the agent
+                            logger.exception("[%s] turn %d: %s failed", label, turn, kind)
+                            result = (f"The {kind} action failed ({type(exc).__name__}: {exc}). "
+                                      "Try another address or action.")
                     else:
                         result = f"Unknown action {kind!r}; use one of: {names}."
                 outcome.actions.append(str(action.get("action")))

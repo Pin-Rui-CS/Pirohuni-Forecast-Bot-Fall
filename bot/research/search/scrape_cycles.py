@@ -38,7 +38,7 @@ DEFAULT_MAX_SCRAPE_CYCLES = 3
 # reads a cycle's pages whole (2026-12-17). Until then a page was cut at
 # 40,000 chars and the joined cycle at 180,000; head cuts like these lost the
 # 45087 reference class (the newsletters' data sat past the cut). The extract
-# runs on SoCLaaS: 1,048,576-token models, 262,144 for Qwen 3.8.
+# runs on SoCLaaS: 1,048,576-token models, 262,144 for GLM 5.4.
 # Soft-stop gate for the scrape-cycle loop: measured extract calls ran 6K-25K
 # input tokens in chars/4 units (44773 ledger); rescaled x1.25 to the
 # 3.2-chars/token units introduced 2026-07-19 (same physical budget). A cycle

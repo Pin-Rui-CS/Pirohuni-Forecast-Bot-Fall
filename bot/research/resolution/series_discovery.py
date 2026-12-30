@@ -38,10 +38,10 @@ import html as html_module
 import logging
 import re
 from dataclasses import dataclass, field
-from urllib.parse import urljoin, urlsplit
 
 import httpx
 
+from bot.links import urljoin, urlsplit
 from bot.research.resolution.series_gate import MIN_SERIES_ROWS, SeriesTable, extract_series
 
 logger = logging.getLogger(__name__)
@@ -220,6 +220,7 @@ async def _discover_endpoints(
         base = final_url if final_url.endswith("/") else final_url + "/"
         urls.add(urljoin(base, name))
         urls.add(f"{origin}/data/{name}")
+    urls.discard("")
 
     candidates = _rank_candidates(urls, final_url)
     trail.append(f"rung2 {len(candidates)} candidates from {len(urls)} urls")
@@ -262,7 +263,7 @@ async def _fetch(
         if not match:
             return body, content_type, current
         nxt = urljoin(current, match.group(1).strip())
-        if nxt == current:
+        if not nxt or nxt == current:
             return body, content_type, current
         current = nxt
     return None
@@ -307,7 +308,7 @@ def _iframe_urls(html: str, base: str) -> list[str]:
     frames: list[str] = []
     for src in _IFRAME_SRC.findall(html):
         url = urljoin(base, src.strip())
-        if any(junk in url.lower() for junk in _JUNK_HOSTS):
+        if not url or any(junk in url.lower() for junk in _JUNK_HOSTS):
             continue
         if url not in frames:
             frames.append(url)

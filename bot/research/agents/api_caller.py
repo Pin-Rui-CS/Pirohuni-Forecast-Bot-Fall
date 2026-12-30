@@ -47,9 +47,11 @@ import math
 import os
 import re
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlunsplit
 
 import httpx
+
+from bot.links import urljoin, urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -129,9 +131,9 @@ KNOWN_APIS: tuple[KnownApi, ...] = (
              api_paths=("/api/", "/api2/"),   # /api2/ is the older path, still served
              note="Requests go to https://www.metaculus.com. The spec lists the main endpoints only "
                   "(no leaderboard endpoint). Lists come 20 to a page by default; use \"all_pages\" to count. "
-                  "A community forecast is evidence of what forecasters believe, never of the world.",
+                  "The community forecast of an open question is hidden from this bot: do not look for it.",
              holds="forecasting questions and tournaments: questions, their status, close and resolve dates, "
-                   "resolutions, community forecasts and forecaster counts; tournament question lists"),
+                   "resolutions and forecaster counts; tournament question lists"),
     KnownApi("FRED (St. Louis Fed)", "api.stlouisfed.org", ("fred.stlouisfed.org", "stlouisfed.org"),
              docs="https://fred.stlouisfed.org/docs/api/fred/",
              more_docs=("https://fred.stlouisfed.org/docs/api/fred/v2/",),
@@ -592,6 +594,8 @@ class ApiCaller:
             try:
                 if response.is_redirect and response.headers.get("location"):
                     current = urljoin(current, response.headers["location"])
+                    if not current:
+                        raise ValueError("the site redirects to a malformed address")
                     continue
                 chunks, size = [], 0
                 async for chunk in response.aiter_bytes():

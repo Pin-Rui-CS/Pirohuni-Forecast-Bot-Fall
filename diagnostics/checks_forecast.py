@@ -1,4 +1,4 @@
-"""Forecast runs: base-rate denominators, internal consistency, arithmetic."""
+"""Forecast runs: base-rate denominators, consistency, spread and posted comments."""
 from __future__ import annotations
 
 import re
@@ -10,8 +10,6 @@ from diagnostics.result import FAIL, INFO, PASS, WARN, Check, skipped
 CAT = "forecast"
 _BASE_RATE = re.compile(r"Base rate cases:?\**\s*\**\s*(\d+)\s*(?:of|/|out of)\s*(\d+)", re.I)
 _FINAL_PROB = re.compile(r"^\s*Probability:\s*(\d+(?:\.\d+)?)\s*%", re.M)
-_OPERAND = r"\d+(?:[.,]\d+)*%?"
-_ARITH = re.compile(rf"((?:{_OPERAND}\s*[×\*÷/+\-−]\s*)+{_OPERAND})\s*(?:≈|=)\s*(-?\d+(?:[.,]\d+)*)\s*(%?)")
 
 
 def base_rate(a: RunArtifacts) -> Check:
@@ -77,30 +75,6 @@ def _evaluate(expression: str) -> float | None:
         return None
 
 
-def arithmetic(a: RunArtifacts) -> Check:
-    """Re-evaluate every inline 'a op b ≈ c' the forecasters wrote (item 11, code part)."""
-    title = "Inline arithmetic in the forecast runs is correct"
-    runs = a.forecast_runs
-    if not runs:
-        return skipped(f"{CAT}.arithmetic", CAT, title, "no run transcripts")
-    checked, wrong = 0, []
-    for n, text in runs:
-        for expression, claimed, _pct in _ARITH.findall(text.replace("**", "")):
-            result = _evaluate(expression)
-            if result is None:
-                continue
-            claim = float(claimed.replace(",", ""))
-            checked += 1
-            tolerance = max(0.51, 0.02 * abs(claim))
-            # Percent and fraction forms mix freely ("0.98 × 0.265 ≈ 26%").
-            if not any(abs(candidate - claim) <= tolerance for candidate in (result, result * 100, result / 100)):
-                wrong.append(f"run {n}: {expression.strip()} = {result:.4g}, written as {claimed}{_pct}")
-    status = FAIL if wrong else PASS if checked else INFO
-    return Check(f"{CAT}.arithmetic", CAT, title, status,
-                 f"{checked} inline calculation(s) re-evaluated, {len(wrong)} wrong",
-                 value={"checked": checked, "wrong": len(wrong)}, evidence=wrong[:10])
-
-
 def spread(a: RunArtifacts) -> Check:
     title = "Disagreement between forecast runs"
     extra = a.forecast.get("extra") or {}
@@ -126,4 +100,4 @@ def posted_comment(a: RunArtifacts) -> Check:
                  f"{len(comment):,} chars", value={"chars": len(comment)})
 
 
-CHECKS = (base_rate, consistency, arithmetic, spread, posted_comment)
+CHECKS = (base_rate, consistency, spread, posted_comment)

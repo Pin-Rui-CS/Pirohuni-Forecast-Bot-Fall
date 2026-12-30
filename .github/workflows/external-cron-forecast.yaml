@@ -31,7 +31,7 @@ name: Forecast via external cron
         default: false
         type: boolean
       research_models:
-        description: "SETTING 1 - research. soclaas = free SoCLaaS models, DeepSeek first, then MiniMax, GLM and Qwen if each fails (evidence plan stays on Sonnet). soclaas-qwen-only = the previous Qwen-only setup. original = paid Sonnet/Opus. qwen = old name for soclaas."
+        description: "SETTING 1 - research. soclaas = free SoCLaaS models, DeepSeek first, then GLM 5.4, Muse Glimmer and GLM 5.3 Flash if each fails (evidence plan stays on Sonnet). soclaas-qwen-only = the previous Qwen-only setup. original = paid Sonnet/Opus. qwen = old name for soclaas."
         required: false
         default: "soclaas"
         type: choice
@@ -74,7 +74,7 @@ name: Forecast via external cron
         default: false
         type: boolean
       forecaster_qwen:
-        description: "Forecaster (reads the brief): the SoCLaaS model, DeepSeek first then MiniMax, GLM, Qwen (free)"
+        description: "Forecaster (reads the brief): the SoCLaaS model, DeepSeek first then GLM 5.4, Muse Glimmer, GLM 5.3 Flash (free)"
         required: false
         default: false
         type: boolean
@@ -355,7 +355,7 @@ jobs:
           # timeouts are parsed with int()/float()).
           # Which SoCLaaS models, in order; each falls back to the next. Swapping
           # in a new model: add it to bot/llm/soclaas_models.py, then put it first here.
-          SOCLAAS_MODEL_CHAIN: ${{ (inputs.research_models || 'soclaas') == 'soclaas-qwen-only' && 'qwen3.8:27b' || 'deepseek-v4.1-flash,x-test-4,glm-5.3-flash,qwen3.8:27b' }}
+          SOCLAAS_MODEL_CHAIN: ${{ (inputs.research_models || 'soclaas') == 'soclaas-qwen-only' && 'qwen3.8:27b' || 'deepseek-v4.1-flash,x-glm-5.4,muse-glimmer-1.5,glm-5.3-flash' }}
           QWEN_RESEARCH_LABELS: ${{ (inputs.research_models || 'soclaas') != 'original' && 'recommended' || '' }}
           QWEN_LADDER: ${{ (inputs.research_models || 'soclaas') != 'original' && '1' || '' }}
           QWEN_START_EFFORT: ${{ (inputs.research_models || 'soclaas') != 'original' && 'scrape-extract=light,asknews-filter=light' || '' }}
@@ -369,6 +369,10 @@ jobs:
           # cases. "auto" = on whenever research runs on SoCLaaS (free model; about 5
           # searches a question). Set to "off" to switch it off.
           HISTORY_BUILDER: auto
+          # Draft forecast + critic choose the second round of research instead of the
+          # artifact check (bot/research/critic.py; SoCLaaS only). Off unless the
+          # repository variable RESEARCH_CRITIC is "on".
+          RESEARCH_CRITIC: ${{ vars.RESEARCH_CRITIC || 'off' }}
 
       - name: Publish run to the forecast library
         # Never fails or blocks forecasting: a no-op until the SUPABASE_*

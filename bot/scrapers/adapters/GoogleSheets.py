@@ -3,10 +3,11 @@ from __future__ import annotations
 import csv
 import io
 import re
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs
 
 import httpx
 
+from bot.links import urlparse
 from bot.scrapers.adapters.base import AdapterResult, UrlAdapter
 
 

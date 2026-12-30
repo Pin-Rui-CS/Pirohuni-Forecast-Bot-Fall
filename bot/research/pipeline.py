@@ -16,10 +16,11 @@ from bot.config import (
 from bot.llm.client import call_llm
 from bot.research.agents.api_caller import KNOWN_APIS
 from bot.llm.cost_manager import HardLimitExceededError, MonetaryCostManager
+from bot.research import critic as research_critic
+from bot.research import request_pool
 from bot.research.search import query_settings, search_service, web_search
 # The near-duplicate test lives with the shared search function, which uses it
 # to keep every tool from repeating a search.
-from bot.research.search.search_service import same_query
 from bot.utils import find_future_full_dates
 from bot.trace import research_trace
 from bot.trace import source_ledger
@@ -30,7 +31,7 @@ ARTIFACT_CHECK_MODEL = "anthropic/claude-sonnet-5.6"
 # The artifact check reads every research section whole. Until 2026-12-17 they
 # were fitted into 60,000 chars (head and tail kept, the middle elided); in 98
 # runs the research ran to ~250,000 chars. The check's SoCLaaS models hold
-# 262,144 tokens (Qwen 3.8) to 1,048,576 (the others).
+# 262,144 tokens (GLM 5.4) to 1,048,576 (the others).
 # Priority band for the Evidence Plan section. It is filtered out of the
 # artifact check's research excerpt (it has its own prompt slot there) but the
 # band is kept so the sort order stays aligned, and so any other caller of
@@ -39,14 +40,9 @@ _PRIORITY_EVIDENCE_PLAN = 2
 _MAX_RETRY_QUERIES = 4  # per retry plan
 # Specialist agents the check may send (bot.research.specialist.MAX_AGENTS).
 _MAX_SPECIALIST_AGENTS = 2
-# Pooling retry plans across SoCLaaS models: every plan's 1st pick, then every
-# 2nd, and so on through each plan's whole list, near-duplicates merged, at most
-# eight searches. Measured 2026-11-04 on three saved questions: 7, 8 and 4
-# searches, each pool holding the decisive query. Until 2026-11-09 only each
-# plan's top two were read, so on Q46579 two duplicates left the pool at 6 while
-# other 3rd picks went unread.
+# Searches kept from all the models' plans together (bot.research.request_pool:
+# one per gap, the plans taking turns).
 _MAX_POOLED_RETRY_QUERIES = 8
-_POOL_TOP_PER_PLAN = _MAX_RETRY_QUERIES
 _PLANNER_LABEL = "artifact-check/planner"
 # Soft-stop gates against the question's reserved compile/forecast token tail
 # (see monetary_cost_manager.research_reserve_input_tokens). Sized from the
@@ -93,6 +89,7 @@ async def run_research(
     fine_print: str = "",
     question_type: str = "",
     target_date: str = "",
+    options: list | None = None,
 ) -> ResearchBundle:
     if ENABLE_ASKNEWS_RESEARCH:
         from bot.research.news.asknews_research import run_asknews_research
@@ -421,22 +418,37 @@ async def run_research(
     )
     # The check's own model writes the verdict and one retry plan; every other
     # SoCLaaS model in the chain writes a retry plan from the same inputs, in
-    # parallel, and the plans are pooled (pool_retry_queries). On Q46525
+    # parallel, and the plans are pooled (request_pool). On Q46525
     # (2026-11-03) DeepSeek alone never looked for the next hearing of the case
     # that decided the question; GLM and Qwen both did.
     already_tried = _already_tried_section()
     check_kwargs = dict(title=title, evidence_plan=evidence_plan, provider_results=included_results,
                         question_dates=question_dates, resolution_criteria=resolution_criteria,
                         fine_print=fine_print, already_tried=already_tried)
-    planner_models = _extra_planner_models()
-    outcomes = await asyncio.gather(
+    # With RESEARCH_CRITIC=on, a draft forecast and its critics choose the second
+    # round instead (bot.research.critic). The check still writes the inputs
+    # banner, and its own plan is used when no critic answers.
+    critic_on = research_critic.enabled()
+    planner_models = [] if critic_on else _extra_planner_models()
+
+    async def critic_plans() -> dict[str, dict]:
+        return await _critic_plans(
+            included_results, title=title, resolution_criteria=resolution_criteria, background=background,
+            fine_print=fine_print, options=options, evidence_plan=evidence_plan,
+            already_tried=already_tried) if critic_on else {}
+
+    critics, *outcomes = await asyncio.gather(
+        critic_plans(),
         verify_required_artifact(**check_kwargs),
         *(verify_required_artifact(**check_kwargs, model=m, label=_PLANNER_LABEL) for m in planner_models),
         return_exceptions=True,
     )
-    for outcome in outcomes:
+    for outcome in (critics, *outcomes):
         if isinstance(outcome, HardLimitExceededError):
             raise outcome
+    if not isinstance(critics, dict):
+        logger.warning("[research] critic failed: %s: %s", type(critics).__name__, critics)
+        critics = {}
     artifact_check = outcomes[0] if isinstance(outcomes[0], dict) else None
     extra_plans = {m: o for m, o in zip(planner_models, outcomes[1:]) if isinstance(o, dict)}
     research_trace.emit(
@@ -473,27 +485,64 @@ async def run_research(
             "[research] artifact check failed; treating the artifact as missing and "
             "retrying with %d evidence-plan queries", len(retry_basis["retry_queries"]),
         )
-    if extra_plans:
-        plans = [("check", retry_basis.get("retry_queries") or [])] + [
-            (model, plan.get("retry_queries") or []) for model, plan in extra_plans.items()]
-        pooled = pool_retry_queries([queries for _, queries in plans],
-                                    already_run=[q for _, _, q in source_ledger.get_queries()])
-        retry_basis = {**retry_basis, "retry_queries": pooled,
-                       "retry_plans": {model: queries for model, queries in plans}}
+    # What chose the second round, for the trace: the check, or the critics.
+    plan_ref = research_trace.ref_doc("artifact_check:v1")
+    agents_from = artifact_check
+
+    async def pool_plans(plans: list[dict], max_agents: int = _MAX_SPECIALIST_AGENTS) -> request_pool.Pooled:
+        return await request_pool.pool(
+            title, [{**p, "queries": (p.get("queries") or [])[:_MAX_RETRY_QUERIES]} for p in plans],
+            max_searches=_MAX_POOLED_RETRY_QUERIES, max_agents=max_agents,
+            already_run=[q for _, _, q in source_ledger.get_queries()])
+
+    if not critics and (artifact_check or extra_plans):
+        own = (retry_basis.get("retry_plan") or {}) if artifact_check else {
+            "queries": [{"query": q} for q in retry_basis["retry_queries"]]}
+        others = [plan.get("retry_plan") or {} for plan in extra_plans.values()]
+        # The check decides how many agents go. When its two are after the same
+        # thing, the second place goes to the next different agent any planner
+        # asked for (every planner's first, then every second).
+        own_agents = own.get("agents") or []
+        other_agents = [p["agents"][rank] for rank in range(_MAX_SPECIALIST_AGENTS)
+                        for p in others if rank < len(p.get("agents") or [])]
+        pooled = await pool_plans(
+            [{"queries": p.get("queries")} for p in (own, *others)] + [{"agents": own_agents + other_agents}],
+            max_agents=min(len(own_agents), _MAX_SPECIALIST_AGENTS))
+        agents_from = {"retry_plan": {"agents": pooled.agents}}
+        retry_basis = {**retry_basis, "retry_queries": pooled.searches,
+                       "retry_plans": {"check": retry_basis.get("retry_queries") or [],
+                                       **{m: p.get("retry_queries") or [] for m, p in extra_plans.items()}}}
         research_trace.emit(
             "retry_pool", "retry plans pooled across models",
-            {"plans": retry_basis["retry_plans"], "pooled": pooled,
+            {"plans": retry_basis["retry_plans"], "pooled": pooled.searches, "agents": pooled.agents,
+             "same_requests": pooled.groups,
              "reasoning": {m: (p.get("retry_plan") or {}).get("reasoning", "") for m, p in extra_plans.items()}},
             reads=[], shown=[research_trace.ref_doc("artifact_check:v1")], writes=[], kind="code", lane="*",
         )
-        logger.info("[research] retry planners %s; pooled %d queries", list(retry_basis["retry_plans"]), len(pooled))
+        logger.info("[research] retry planners %s; pooled %d queries", list(retry_basis["retry_plans"]), len(pooled.searches))
+    elif critics:
+        plan_ref = research_trace.ref_doc(research_critic.CRITIC_DOC)
+        pooled = await pool_plans([plan["retry_plan"] for plan in critics.values()])
+        agents_from = {"retry_plan": {"agents": pooled.agents}}
+        retry_basis = {"status": (artifact_check or {}).get("status", "unknown"), "retry_queries": pooled.searches,
+                       "retry_plan": next(iter(critics.values()))["retry_plan"],
+                       "retry_plans": {model: plan["retry_queries"] for model, plan in critics.items()}}
+        research_trace.emit(
+            "retry_pool", "critics' plans pooled across models",
+            {"plans": retry_basis["retry_plans"], "pooled": pooled.searches, "agents": pooled.agents,
+             "same_requests": pooled.groups,
+             "reasoning": {m: plan["retry_plan"]["reasoning"] for m, plan in critics.items()}},
+            reads=[], shown=[plan_ref], writes=[], kind="code", lane="*",
+        )
+        logger.info("[research] critics %s; pooled %d queries", list(critics), len(pooled.searches))
+    if critic_on and not critics:
+        logger.warning("[research] no critic answered; the artifact check's own retry plan is used")
     retry_label = _select_retry_provider_label(chosen_search_result, ordered_search_engines)
     pre_retry_result_count = len(included_results)
-    # Specialist agents the check's own model sent (the extra planners only
-    # add queries). They run beside the web-search retry below.
+    # Specialist agents run beside the web-search retry below.
     specialist_tasks = _start_specialists(
-        run_provider, artifact_check, title=title, resolution_criteria=resolution_criteria,
-        fine_print=fine_print, already_tried=already_tried, target_date=target_date)
+        run_provider, agents_from, title=title, resolution_criteria=resolution_criteria,
+        fine_print=fine_print, already_tried=already_tried, target_date=target_date, plan_ref=plan_ref)
 
     # The retry planner decides: any queries mean a retry, whatever the artifact
     # verdict says (2026-11-04; it used to fire only on "missing"/"partial").
@@ -522,7 +571,7 @@ async def run_research(
                 "retry_provider": retry_label,
             },
             status="skipped",
-            reads=[], shown=[research_trace.ref_doc("artifact_check:v1")], writes=[], kind="note", lane="*",
+            reads=[], shown=[plan_ref], writes=[], kind="note", lane="*",
         )
     elif wants_artifact_retry:
         retry_queries = [
@@ -545,7 +594,7 @@ async def run_research(
             source_ledger.set_source_context(retry_label, "artifact retry")
             retry_result = await run_provider(
                 f"Focused Artifact Retry ({retry_label})",
-                shown=[research_trace.ref_doc("artifact_check:v1")],
+                shown=[plan_ref],
                 lane=retry_label,
                 research_call=lambda: asyncio.wait_for(
                     web_search.run_web_research(
@@ -556,7 +605,6 @@ async def run_research(
                         fine_print=fine_print,
                         asknews_research=search_asknews_research,
                         preset_queries=retry_queries,
-                        max_scrape_cycles=1,
                         reason="artifact retry",
                     ),
                     timeout=ARTIFACT_RETRY_TIMEOUT_SECONDS,
@@ -582,7 +630,7 @@ async def run_research(
                     "retry_provider": retry_label,
                 },
                 status="ok" if retry_included else "no-usable-result",
-                reads=[], shown=[research_trace.ref_doc("artifact_check:v1")], writes=[], kind="note", lane="*",
+                reads=[], shown=[plan_ref], writes=[], kind="note", lane="*",
             )
             if retry_included:
                 included_results.append((retry_result[0], retry_result[1] or ""))
@@ -610,7 +658,7 @@ async def run_research(
                 "artifact_status": (retry_basis or {}).get("status"),
                 "retry_queries": (retry_basis or {}).get("retry_queries") or [],
             },
-            reads=[], shown=[research_trace.ref_doc("artifact_check:v1")], writes=[], kind="note", lane="*",
+            reads=[], shown=[plan_ref], writes=[], kind="note", lane="*",
         )
 
     for task in specialist_tasks:
@@ -1248,21 +1296,22 @@ def _start_history_builder(run_provider, search_ready: asyncio.Future, *, title:
     return asyncio.create_task(run())
 
 
-def _start_specialists(run_provider, artifact_check: dict | None, *, title: str, resolution_criteria: str,
-                       fine_print: str, already_tried: str, target_date: str = "") -> "list[asyncio.Task]":
-    """Start the specialist agents the check's retry plan asked for, as tasks
+def _start_specialists(run_provider, plan: dict | None, *, title: str, resolution_criteria: str,
+                       fine_print: str, already_tried: str, target_date: str = "",
+                       plan_ref: str = "doc:artifact_check:v1") -> "list[asyncio.Task]":
+    """Start the specialist agents the retry plan (the check's, or a critic's) asked for, as tasks
     that each return ``(name, section)``. None when the check failed, sent no
     agent, or the agents are switched off."""
     from bot.research import specialist
 
-    tasks = specialist.parse_tasks((artifact_check or {}).get("retry_plan"))
+    tasks = specialist.parse_tasks((plan or {}).get("retry_plan"))
     research_trace.emit(
         "specialist_decision", "specialist agents",
-        {"asked": ((artifact_check or {}).get("retry_plan") or {}).get("agents") or [],
+        {"asked": ((plan or {}).get("retry_plan") or {}).get("agents") or [],
          "started": [vars(t) | {"columns": list(t.columns), "queries": list(t.queries), "items": list(t.items)} for t in tasks]
          if specialist.enabled() else [],
          "enabled": specialist.enabled()},
-        reads=[], shown=[research_trace.ref_doc("artifact_check:v1")], writes=[], kind="note", lane="*",
+        reads=[], shown=[plan_ref], writes=[], kind="note", lane="*",
     )
     if not tasks or not specialist.enabled():
         return []
@@ -1278,7 +1327,7 @@ def _start_specialists(run_provider, artifact_check: dict | None, *, title: str,
             lambda task=task: specialist.run(
                 task, title=title, resolution_criteria=resolution_criteria, fine_print=fine_print,
                 already_tried=already_tried, target_date=target_date),
-            shown=[research_trace.ref_doc("artifact_check:v1")],
+            shown=[plan_ref],
             lane=name,
         )))
     return started
@@ -1351,25 +1400,6 @@ def _already_tried_section() -> str:
     ])
 
 
-def pool_retry_queries(plans: list[list[str]], already_run: list[str] = (),
-                       cap: int = _MAX_POOLED_RETRY_QUERIES, top: int = _POOL_TOP_PER_PLAN) -> list[str]:
-    """One retry list from several models' plans: every plan's 1st query,
-    then every plan's 2nd, and so on, skipping near-duplicates of a kept query
-    or of a search already run, until ``cap``. The decisive query is often a
-    model's 2nd pick and proposed by one model only, so every plan's top picks
-    come before any plan's later ones; the later picks fill slots that
-    duplicates left empty."""
-    kept: list[str] = []
-    for rank in range(top):
-        for plan in plans:
-            if rank >= len(plan) or len(kept) >= cap:
-                continue
-            query = str(plan[rank]).strip()
-            if query and not any(same_query(query, other) for other in (*kept, *already_run)):
-                kept.append(query)
-    return kept
-
-
 def _extra_planner_models() -> list[str]:
     """SoCLaaS models that write extra retry plans beside the check's own: the
     rest of SOCLAAS_MODEL_CHAIN, when research runs on SoCLaaS. None on an
@@ -1378,6 +1408,39 @@ def _extra_planner_models() -> list[str]:
     if not llm_provider.qwen_research_labels() or not llm_provider.api_key_for(llm_provider.ENDPOINT_SOCLAAS):
         return []
     return list(soclaas_models.chain()[1:])
+
+
+async def _critic_plans(sections: list[tuple[str, str]], *, title: str, resolution_criteria: str, background: str,
+                        fine_print: str, options: list | None, evidence_plan: str,
+                        already_tried: str) -> dict[str, dict]:
+    """{critic model: {"retry_queries", "retry_plan"}} for each critic whose reply
+    could be read. A critic that wants nothing more is kept, with empty lists."""
+    sections = [(n, c) for n, c in sections if _artifact_check_section_priority(n) != _PRIORITY_EVIDENCE_PLAN]
+    review = await research_critic.review(
+        title=title, resolution_criteria=resolution_criteria, background=background, fine_print=fine_print,
+        options=options, today=datetime.date.today().isoformat(), evidence_plan=evidence_plan,
+        research=fit_artifact_check_sections(sections), already_tried=already_tried,
+        search_settings=query_settings.guide(), api_keys=", ".join(a.name for a in KNOWN_APIS if a.key_env),
+        max_agents=_MAX_SPECIALIST_AGENTS, max_retry_queries=_MAX_RETRY_QUERIES,
+        reads=[research_trace.ref_section(n) for n, _ in sections])
+    plans = {}
+    for model, reply in review.replies.items():
+        try:
+            parsed = _extract_json_object(reply)
+            if not isinstance(parsed.get("retry_plan"), dict):
+                raise ValueError('no "retry_plan"')
+            queries, plan = _parse_retry_plan(parsed)
+        except ValueError as exc:
+            logger.warning("[critic] %s: unreadable reply: %s", model, exc)
+            continue
+        plans[model] = {"retry_queries": queries[:_MAX_RETRY_QUERIES], "retry_plan": plan}
+    research_trace.emit(
+        "research_critic", "critics' plans for the second round", plans or review.replies,
+        status="ok" if plans else "failed", reads=["input:question"] + [research_trace.ref_section(n) for n, _ in sections],
+        shown=[research_trace.ref_doc("plan"), research_trace.ref_doc(research_critic.DRAFT_DOC)],
+        writes=[research_trace.ref_doc(research_critic.CRITIC_DOC)] if plans else [], kind="model", lane="*",
+    )
+    return plans
 
 
 def _parse_retry_plan(parsed: dict) -> tuple[list[str], dict]:

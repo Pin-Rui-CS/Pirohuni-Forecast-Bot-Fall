@@ -25,10 +25,11 @@ import json
 import logging
 import re
 from typing import Awaitable, Callable
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode
 
 import httpx
 
+from bot.links import urlsplit
 from bot.research.agents.api_caller import ApiCaller, _key_for, _redact, find_known_api
 from bot.research.resolution.series_discovery import SeriesArtifact
 from bot.research.resolution.series_gate import MIN_SERIES_ROWS, extract_series

@@ -150,7 +150,7 @@ def _retry_after_seconds(response: httpx.Response) -> float:
 
 
 def _is_pdf_address(url: str) -> bool:
-    from urllib.parse import urlparse
+    from bot.links import urlparse
 
     return urlparse(url).path.lower().endswith(".pdf")
 

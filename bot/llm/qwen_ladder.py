@@ -305,6 +305,8 @@ def timeout_seconds(label: str = "") -> float:
 DEFAULT_START_EFFORT: dict[str, str] = {"api-caller": soclaas_models.LIGHT,
                                         "fetch-check": soclaas_models.LIGHT,
                                         "fetch-api": soclaas_models.LIGHT,
+                                        "answer-check": soclaas_models.LIGHT,
+                                        "request-grouping": soclaas_models.LIGHT,
                                         "forecast-comment": soclaas_models.LIGHT,
                                         "diagnostics/": soclaas_models.LIGHT}
 

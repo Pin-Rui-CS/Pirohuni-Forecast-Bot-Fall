@@ -20,7 +20,9 @@ import re
 import threading
 from contextvars import ContextVar
 from dataclasses import dataclass
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlunsplit
+
+from bot.links import urlsplit
 
 # Roles a URL can play in the research.
 ROLE_CANDIDATE = "candidate"            # returned by a search/provider, not (yet) scraped

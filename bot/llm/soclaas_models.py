@@ -3,7 +3,7 @@
 Every model-specific fact the bot needs to talk to a SoCLaaS model lives in
 SOCLAAS_MODELS. Which models it uses, in order, is SOCLAAS_MODEL_CHAIN:
 
-    SOCLAAS_MODEL_CHAIN="deepseek-v4.1-flash,x-test-4,glm-5.3-flash,qwen3.8:27b"   # DeepSeek, MiniMax, GLM, Qwen
+    SOCLAAS_MODEL_CHAIN="deepseek-v4.1-flash,x-glm-5.4,muse-glimmer-1.5,glm-5.3-flash"
 
 Callers ask for the role name ``"soclaas"`` (SOCLAAS_ROLE) rather than a
 model id; it resolves to the head of the chain, and the request ladder
@@ -90,6 +90,29 @@ SOCLAAS_MODELS: Final[dict[str, SoclaasModel]] = {m.model_id: m for m in (
         quota_rate=(157_019.0, 507_577.0),  # 2026-11-02
         note="GLM 5.3 Flash (id 'x-test-1' until 2026-12-08); 1M-token context",
     ),
+    # GLM 5.4 and Muse Glimmer 1.5 (probe and a small benchmark on the bot's own
+    # tasks, 2026-12-29: two briefs, three critic plans, 90 quote checks, all at
+    # high / low effort). Both accept xhigh too; the ladder keeps to what was tested.
+    SoclaasModel(
+        "x-glm-5.4",
+        reply_names=("glm-5.4",),
+        efforts=("high", "low"),
+        no_think_effort="low",
+        sampler={"temperature": 1, "top_p": .95},
+        quota_rate=(1_280_901.0, 4_182_776.0),  # 2026-12-29
+        note="GLM 5.4, labelled 'Test' on SoCLaaS (may be withdrawn); 262k-token context",
+    ),
+    SoclaasModel(
+        "muse-glimmer-1.5",
+        reply_names=("muse-glimmer-1.5:30b",),
+        efforts=("high", "low"),
+        no_think_effort="low",
+        sampler={"temperature": 1, "top_p": .95},
+        quota_rate=(300_000.0, 1_200_000.0),  # 2026-12-29
+        note="Muse Glimmer 1.5 30B; 1M-token context",
+    ),
+    # Not in the chain: gone from /v1/models by 2026-12-29 (every recent call was
+    # refused or got HTTP 503). Kept so stored runs that name it can be read.
     SoclaasModel(
         "x-test-4",
         reply_names=("minimax-m3.1-flash",),
@@ -131,7 +154,7 @@ SOCLAAS_MODELS: Final[dict[str, SoclaasModel]] = {m.model_id: m for m in (
         "qwen3.8:27b",
         efforts=("xhigh", "medium"),
         quota_rate=(404_351.0, 2_365_332.0),
-        note="Qwen 3.8 27B; the bot's SoCLaaS model until 2026-10, now last in the chain",
+        note="Qwen 3.8 27B; the bot's SoCLaaS model until 2026-10; left the chain on 2026-12-29 (too slow: 600 s timeouts)",
     ),
     # Listed for routing and quota accounting. Their efforts are the Qwen
     # defaults and have NOT been verified on the gateway -- probe before use.
@@ -142,7 +165,7 @@ SOCLAAS_MODELS: Final[dict[str, SoclaasModel]] = {m.model_id: m for m in (
 
 # What callers ask for when they mean "the bot's SoCLaaS model".
 SOCLAAS_ROLE: Final = "soclaas"
-DEFAULT_CHAIN: Final = "deepseek-v4.1-flash,x-test-4,glm-5.3-flash,qwen3.8:27b"
+DEFAULT_CHAIN: Final = "deepseek-v4.1-flash,x-glm-5.4,muse-glimmer-1.5,glm-5.3-flash"
 
 # Old gateway ids, still served as aliases (SoCLaaS, 2026-12-08). Read as the
 # real id everywhere, so stored runs and env settings that name them still work.

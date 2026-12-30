@@ -23,10 +23,11 @@ from __future__ import annotations
 
 import os
 import re
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlunsplit
 
 import httpx
 
+from bot.links import urlsplit
 from bot.scrapers.adapters.base import AdapterResult, UrlAdapter
 
 _HOSTS = {"www.sec.gov", "sec.gov"}

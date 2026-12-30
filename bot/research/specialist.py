@@ -28,6 +28,7 @@ import logging
 import os
 
 from bot.llm import provider as llm_provider
+from bot.research.agents import answer_check
 from bot.research.agents.page_tools import PageReader, actions_guide
 from bot.research.history import history_builder
 from bot.research.history.table_store import MAX_COLUMNS, MAX_NOTE_QUOTE_CHARS, MIN_NOTE_QUOTE_CHARS, TableStore
@@ -105,8 +106,8 @@ def parse_tasks(retry_plan: dict | None) -> list[Task]:
 
 
 def _system_prompt(*, task: Task, title: str, resolution_criteria: str, fine_print: str,
-                   found: list[str], already_tried: str, today: str) -> str:
-    found_block = "\n".join(f"- {line}" for line in found) or "- (none)"
+                   found: str, already_tried: str, today: str) -> str:
+    found_block = found or "- (none)"
     if task.kind == "table":
         job = f"""YOUR JOB: build the table already set up for you (Table A), copying rows from pages you
 read. One row = {task.row_is or 'one case'}. Rows go in with add_rows (each with the page's address and a
@@ -124,9 +125,10 @@ Your task may ask for several separate facts (ITEMS). {'They are listed for you 
 'Your FIRST action lists them: {"action": "items", "items": ["each separate fact the task asks for", "..."]}.'}
 Tie every quote to its item: {{"url": "...", "quote": "...", "item": 2}}. Work through every item: a
 number that no page shows (how many of something, a total, a filtered count) may be in the site's API
--- ask it with "ask_api". Finish only when each item has a quote, or say what you
-tried for it in the final action's "not_found"; a final that leaves an item unaccounted for is
-sent back once."""
+-- ask it with "ask_api". A separate check reads each item with its quotes and says whether they
+answer it; background does not. An item it calls STILL OPEN needs a better quote. Finish only when each
+item is answered, or say what you tried for it in the final action's "not_found"; a final that leaves an
+item unaccounted for is sent back once."""
     return f"""You are a specialist research step of a forecasting bot. Today is {today}.
 
 Question: {title}
@@ -145,7 +147,8 @@ What research has already tried (do not repeat these searches; a page listed as 
 only by a plain download, so look for the same fact on another page or in another format):
 {already_tried}
 
-Pages the bot's searches found:
+Pages the bot's searches found (each with the start of what the search engine showed of it). Look here
+before you search: a page listed here can be fetched at once.
 {found_block}
 
 Reply with exactly ONE JSON object per turn, nothing else. Actions:
@@ -182,13 +185,14 @@ async def run(task: Task, *, title: str, resolution_criteria: str = "", fine_pri
                 "why": task.why}] if task.kind == "table" else [])
     outcome = await history_builder.drive(
         system=_system_prompt(task=task, title=title, resolution_criteria=resolution_criteria,
-                              fine_print=fine_print, found=history_builder.start_hits(),
+                              fine_print=fine_print, found=history_builder.all_hits(),
                               already_tried=already_tried or "(not listed)", today=today.isoformat()),
         store=store, pages=pages, budget=budget, today=today, label=LABEL, trace_stage="specialist",
         trace_name=f"specialist agent: {task.short()}", search_reason="specialist agent",
         max_turns=MAX_TURNS, max_pages=MAX_PAGES, wall_seconds=WALL_SECONDS,
         tables=tables, queries=list(task.queries), set_up_by="the artifact check",
-        opening_note=f"Your task: {task.task}", items=list(task.items), track_items=task.kind == "quotes")
+        opening_note=f"Your task: {task.task}", items=list(task.items), track_items=task.kind == "quotes",
+        judge=lambda item, passages: answer_check.judge(item, passages, task=task.task, today=today.isoformat()))
     logger.info("[specialist] %s (%s): %d turns, %d searches, %d pages, %d rows, %d quotes, %d rejected%s",
                 task.short(), task.kind, outcome.turns, budget.used, len(pages.fetched), store.row_count(),
                 len(store.notes), store.rejected, f"; stopped: {outcome.stopped}" if outcome.stopped else "")
@@ -198,8 +202,10 @@ async def run(task: Task, *, title: str, resolution_criteria: str = "", fine_pri
     stopped = (f" The run stopped before the agent finished ({outcome.stopped})." if outcome.final is None else "")
     what = ("copied rows into the table below" if task.kind == "table"
             else "copied the passages below word for word")
+    checked = (" A separate model read each item with its quotes and judged whether they answer it."
+               if store.item_checks else "")
     return (f"_The artifact check, after reading all the research, sent a SoCLaaS agent to find one thing it "
             f"still lacked: \"{task.task}\". The agent {what} from pages it fetched in this run "
             f"({budget.used} searches, {len(pages.fetched)} pages read). Code found every row's quote and "
             f"every quote on its page. Code did NOT check that the agent read a row correctly or that the "
-            f"finds are complete. Nothing here is a forecast.{stopped}_\n\n{body}")
+            f"finds are complete.{checked} Nothing here is a forecast.{stopped}_\n\n{body}")

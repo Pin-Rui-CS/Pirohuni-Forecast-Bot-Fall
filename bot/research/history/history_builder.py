@@ -25,6 +25,7 @@ search engines' credits, capped at MAX_SEARCHES per question.
 """
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from datetime import date
 import logging
@@ -42,7 +43,7 @@ from bot.research.history.table_store import (MAX_COLUMNS, MAX_COUNTS, MAX_NOTE_
                                               MAX_TABLES, MIN_NOTE_QUOTE_CHARS, TableStore)
 from bot.research.history.table_store import number as table_number
 from bot.research.search import query_settings, search_service
-from bot.trace import source_ledger
+from bot.trace import research_trace, source_ledger
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,8 @@ MAX_QUERIES_PER_SEARCH = 3
 MAX_SAME_FIELD_DOCUMENTS = 40
 WALL_SECONDS = float(os.getenv("HISTORY_BUILDER_TIMEOUT_SECONDS", "1600"))
 MAX_START_HITS = 30
+HIT_SNIPPET_CHARS = 220   # as in a search's own results (search_service.format_outcome)
+LAST_CHECK_SECONDS = 180.0   # for the answer check after the last turn
 
 
 def enabled() -> bool:
@@ -85,6 +88,25 @@ def start_hits() -> list[str]:
         seen.add(hit.url)
         lines.append(f"{' '.join(hit.title.split()) or '(no title)'} -- {hit.url}")
     return lines[:MAX_START_HITS]
+
+
+def all_hits() -> str:
+    """Every page this question's searches have found, under the search that
+    found it first: title, date, address and the start of the engine's snippet.
+
+    For the specialist agents. Until 2026-12-30 they saw the first 30 titles of
+    about 109 pages, and 19% of what their own searches (four each) returned
+    had already been found."""
+    seen, by_query = set(), {}
+    for hit in source_ledger.get_search_hits():
+        if hit.url in seen:
+            continue
+        seen.add(hit.url)
+        date_ = f" ({hit.date})" if hit.date else ""
+        by_query.setdefault(hit.query, []).append(
+            f"- {' '.join(hit.title.split()) or '(no title)'}{date_} -- {hit.url}\n"
+            f"  {' '.join(hit.snippet.split())[:HIT_SNIPPET_CHARS]}".rstrip())
+    return "\n".join(f"Search: {query or '(not named)'}\n" + "\n".join(lines) for query, lines in by_query.items())
 
 
 def _indent(text: str, spaces: int) -> str:
@@ -378,7 +400,8 @@ async def drive(*, system: str, store: TableStore, pages: PageReader, budget: se
                 today: date, label: str, trace_stage: str, trace_name: str, search_reason: str,
                 max_turns: int, max_pages: int, wall_seconds: float, tables: list | None = None,
                 queries: list | None = None, set_up_by: str = "", opening_note: str = "",
-                items: list[str] | None = None, track_items: bool = False) -> loop.Outcome:
+                items: list[str] | None = None, track_items: bool = False,
+                judge=None) -> loop.Outcome:
     """The turn loop of an agent that fills a TableStore: the history builder,
     and the specialist agents the artifact check sends (bot.research.specialist).
     ``tables`` set up before the first turn (by ``set_up_by``) and ``queries``
@@ -388,7 +411,27 @@ async def drive(*, system: str, store: TableStore, pages: PageReader, budget: se
     ``track_items``: the task's separate facts (``items``, or listed by the
     model in its first action when none are given) are tracked one by one;
     each turn shows which are open, and a "final" leaving one open, with no
-    account of what was tried, is turned down once while turns remain."""
+    account of what was tried, is turned down once while turns remain.
+    ``judge(item, passages)`` (the answer check) says whether an item's quotes
+    answer it, each time quotes are added; "no" leaves the item open."""
+
+    async def check_items() -> None:
+        """Have the answer check read every item whose quotes changed."""
+        if judge is None or not track_items:
+            return
+
+        async def one(n: int) -> None:
+            read = tuple(store.item_quotes[n])
+            passages = store.item_passages(n)
+            verdict = await judge(store.items[n - 1], passages)
+            if verdict is None:
+                return
+            store.set_check(n, read, *verdict)
+            research_trace.emit("answer_check", f"answer check: item {n}: {verdict[0]}",
+                                {"item": store.items[n - 1], "verdict": verdict[0], "why": verdict[1],
+                                 "passages": [{"quote": q, "url": u} for q, u in passages]}, kind="model")
+
+        await asyncio.gather(*(one(n) for n in store.unchecked_items()))
 
     async def run_search(queries) -> str:
         queries = [str(q) for q in (queries if isinstance(queries, list) else [])][:MAX_QUERIES_PER_SEARCH]
@@ -436,26 +479,31 @@ async def drive(*, system: str, store: TableStore, pages: PageReader, budget: se
             return store.count(action.get("table"), action.get("where") or [])
 
         async def add_quotes(action: dict) -> str:
-            return store.add_quotes(action.get("quotes") or [])
+            result = store.add_quotes(action.get("quotes") or [])
+            await check_items()
+            return result
 
         async def set_items(action: dict) -> str:
             return store.set_items(action.get("items"))
 
-        def check_final(action: dict) -> str:
+        async def check_final(action: dict) -> str:
             """Turn down a final that leaves an item open (see track_items)."""
             if not track_items:
                 return ""
             carried(action)
             store.add_quotes(action.get("also_noted") or [])
             store.note_not_found(action.get("not_found"))
+            await check_items()
             if not store.items:
                 return ('Not finished: list the separate facts your task asks for first, '
                         '{"action": "items", "items": ["..."]}, and account for each.')
             still_open = store.open_items()
             if not still_open:
                 return ""
-            lines = "\n".join(f"  {n}. {store.items[n - 1]}" for n in still_open)
-            return (f"Not finished. These items have no kept quote and no account of what you tried:\n{lines}\n"
+            lines = "\n".join(f"  {n}. {store.items[n - 1]}"
+                              + (f" -- the quotes kept do not answer it: {store.item_state(n)[1]}"
+                                 if store.item_quotes.get(n) else "") for n in still_open)
+            return (f"Not finished. These items have no quote that answers them and no account of what you tried:\n{lines}\n"
                     "Keep looking with the turns you have (a site's API often holds a number no page shows), "
                     'or send final again with "not_found": {"<item number>": "what you tried"} for each.')
 
@@ -480,6 +528,7 @@ async def drive(*, system: str, store: TableStore, pages: PageReader, budget: se
         def with_carried(handler):
             async def run_both(action: dict) -> str:
                 first = carried(action)
+                await check_items()
                 result = await handler(action)
                 return f"{first}\n\n{result}" if first else result
             return run_both
@@ -533,4 +582,9 @@ async def drive(*, system: str, store: TableStore, pages: PageReader, budget: se
     if outcome.final is not None:
         carried(outcome.final)   # rows, counts and quotes sent with the final action
         store.finish(outcome.final)
+    try:   # quotes sent with the last action; the loop's own clock has stopped
+        async with asyncio.timeout(LAST_CHECK_SECONDS):
+            await check_items()
+    except TimeoutError:
+        logger.warning("[%s] the last answer check ran out of time; those items are shown unchecked", label)
     return outcome
