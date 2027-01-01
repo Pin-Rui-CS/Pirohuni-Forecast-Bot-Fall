@@ -15,6 +15,7 @@ from bot.config import (
 )
 from bot.llm.client import call_llm
 from bot.research.agents.api_caller import KNOWN_APIS
+from bot.research.agents.page_cache import question_pages
 from bot.llm.cost_manager import HardLimitExceededError, MonetaryCostManager
 from bot.research import critic as research_critic
 from bot.research import request_pool
@@ -82,6 +83,7 @@ class ResearchBundle:
     raw_research_view: str = ""
 
 
+@question_pages()
 async def run_research(
     title: str,
     resolution_criteria: str = "",

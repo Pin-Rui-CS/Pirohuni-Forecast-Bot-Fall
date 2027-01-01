@@ -187,14 +187,14 @@ async def explore(*, title: str, resolution_criteria: str, fine_print: str = "",
                                      [str(c) for c in action.get("columns") or []], today)
 
         async def text(action: dict) -> str:
-            return await pages.text(client, str(action.get("url") or ""), loop.int_arg(action, "from"), today)
+            return await pages.read_action(client, action, today, loop.int_arg(action, "from"))
 
         async def source(action: dict) -> str:
             return await pages.text(client, str(action.get("url") or ""), loop.int_arg(action, "from"),
                                     today, source=True)
 
         async def find(action: dict) -> str:
-            return await pages.find(client, str(action.get("url") or ""), str(action.get("word") or ""), today)
+            return await pages.read_action(client, action, today)
 
         async def rows(action: dict) -> str:
             return pages.rows(str(action.get("table")), str(action.get("contains") or ""))
@@ -208,18 +208,20 @@ async def explore(*, title: str, resolution_criteria: str, fine_print: str = "",
 
         outcome = await loop.run(
             system=system,
+            opening=pages.available_pages(title + " " + resolution_criteria),
             handlers={"fetch": fetch, "text": text, "source": source, "find": find, "rows": rows,
                       "image": image, "ask_api": ask_api},
             label=LABEL, trace_stage="explore", trace_name="source explorer",
             max_turns=MAX_TURNS, wall_seconds=WALL_SECONDS,
-            meta=lambda: {"pages_fetched": len(pages.fetched)})
+            meta=lambda: {"pages_fetched": len(pages.fetched), "pages_read": len(pages.read_urls())})
     report = str((outcome.final or {}).get("report") or "").strip()
     if not report:
         return ""
-    page_lines = "\n".join(f"- {u}" for u in dict.fromkeys(pages.fetched))
+    read = pages.read_urls()
+    page_lines = "\n".join(f"- {u}" for u in read)
     return (
         f"_A SoCLaaS model browsed the resolution source's own pages and documents and read their "
-        f"text and the data embedded in their source ({len(pages.fetched)} pages). Values below "
+        f"text and the data embedded in their source ({len(read)} pages). Values below "
         f"are quoted from those pages and tables; anything labelled as the source's forecast is "
         f"the source's own projection, not a measurement._\n\n{report}\n\n### Pages read\n{page_lines}"
     )

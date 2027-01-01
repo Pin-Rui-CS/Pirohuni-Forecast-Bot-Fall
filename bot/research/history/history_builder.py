@@ -33,9 +33,12 @@ import os
 
 import httpx
 
+from bot.links import urlsplit
 from bot.llm import provider as llm_provider
 from bot.research.agents import loop
-from bot.research.agents.page_tools import USER_AGENT, PageReader, actions_guide, host_of, page_links
+from bot.research.agents.page_tools import (
+    DATA_SUFFIXES, DOCUMENT_SUFFIXES, USER_AGENT, PageReader, actions_guide, host_of, page_links,
+)
 from bot.research.evidence_plan import (ARTIFACT_HEADING, HISTORY_TABLES_HEADING, MAIN_SIGNAL_HEADING, plan_history,
                                         plan_sections)
 from bot.research.history import same_field
@@ -114,6 +117,36 @@ def _indent(text: str, spaces: int) -> str:
     return text.replace("\n", "\n" + " " * spaces)
 
 
+# The prompt text of the two table actions, for every agent "drive" runs (this one and
+# the specialists): each has the handlers, so each is told of them. Until 2027-01-01
+# only the history builder was, and the specialists read similar pages one by one
+# until their turns ran out.
+SAME_FIELD_GUIDE = f"""  {{"action": "same_field", "table": "A", "columns": {{"date": "date", "value": "..."}},
+    "example": {{"url": "...", "value": "20,552", "date": "11 de noviembre de 2026", "date_iso": "2026-11-11"}},
+    "documents": {{"from_page": "...", "links_containing": "...", "max": {MAX_SAME_FIELD_DOCUMENTS}}}}}
+      For a table whose rows are editions of ONE recurring report (a daily bulletin, a weekly
+      situation report) listed on a page. Read one edition yourself first; in "example" give that
+      edition's address, the value exactly as it is written there, and the edition's own date as
+      written there plus in YYYY-MM-DD. Code learns the words just before the value and before the
+      date, reads up to {MAX_SAME_FIELD_DOCUMENTS} editions for free and adds a row per edition. Give "urls" in
+      documents or "links_containing" to select matching pages already read and links from "from_page".
+      For files, matching names come first, then other files of the same type. Editions
+      it cannot read are listed back; if the report's wording changed, send same_field again with
+      an example from one of those. One turn, and the editions do not use your page budget.
+      For dated pages use one row per date and "documents": {{"template":"https://site/path?year=YYYY&month=MM&day=DD",
+      "years":[2018,2025],"days":["12-11","12-25"]}}. Years are inclusive. Each page must state its requested date."""
+COUNT_GUIDE = f"""  {{"action": "count", "table": "A", "where": [{{"column": "...", "op": ">=", "value": "..."}}]}}
+      Code counts the rows meeting every condition (ops: >=, <=, >, <, ==, !=, contains) and adds the
+      count to the report, up to {MAX_COUNTS} per table. Ask for the counts a forecaster would want: how
+      many rows are at or past the question's threshold, how many cases ended the way the question
+      asks about. Rows whose value is missing or unreadable are left out and reported. To count
+      within a group of rows, add the group as a condition: the count is then also given out of
+      the rows in that group.
+      To count a word in each report, use find with "urls" and "whole_word":true. In a two-column
+      table use a date or report label and a column named after the word (e.g. "neutral_count").
+      Quote the heading that identifies the report. Code checks the count against that URL."""
+
+
 def _system_prompt(*, title: str, resolution_criteria: str, fine_print: str, background: str,
                    artifact: str, found: list[str], today: str) -> str:
     found_block = ("\n".join(f"- {line}" for line in found)
@@ -175,27 +208,13 @@ Reply with exactly ONE JSON object per turn, nothing else:
       it gives the whole history at once, with each value exactly as the source publishes it.
       {_indent(query_settings.guide(), 6)}
 {actions_guide(MAX_PAGES)}
-  {{"action": "same_field", "table": "A", "columns": {{"date": "date", "value": "..."}},
-    "example": {{"url": "...", "value": "20,552", "date": "11 de noviembre de 2026", "date_iso": "2026-11-11"}},
-    "documents": {{"from_page": "...", "links_containing": "...", "max": {MAX_SAME_FIELD_DOCUMENTS}}}}}
-      For a table whose rows are editions of ONE recurring report (a daily bulletin, a weekly
-      situation report) listed on a page. Read one edition yourself first; in "example" give that
-      edition's address, the value exactly as it is written there, and the edition's own date as
-      written there plus in YYYY-MM-DD. Code learns the words just before the value and before the
-      date, reads up to {MAX_SAME_FIELD_DOCUMENTS} editions linked from "from_page" for free (when the editions are files,
-      every link to a file of the example's type, in the page's order; for web pages, the links
-      containing "links_containing"; or give "urls"), and adds a row per edition it can read. Editions
-      it cannot read are listed back; if the report's wording changed, send same_field again with
-      an example from one of those. One turn, and the editions do not use your page budget.
+{SAME_FIELD_GUIDE}
+  {{"action": "add_rows", "table": "A", "rows": [{{"values": {{"date": "2021-09-26", "...": "..."}}, "url": "...", "quote": "..."}}, ...]}}
       Copies rows into your table. Each row needs the address of a page you fetched and a "quote":
       a short piece of text copied EXACTLY from a tool result for that page, holding the row's
       value. Code looks for the quote on the page and rejects the row if it is not there, so a row
       from memory cannot get in. Send many rows per turn. Rejected rows come back with the reason.
-  {{"action": "count", "table": "A", "where": [{{"column": "...", "op": ">=", "value": "..."}}]}}
-      Code counts the rows meeting every condition (ops: >=, <=, >, <, ==, !=, contains) and adds the
-      count to the report, up to {MAX_COUNTS} per table. Ask for the counts a forecaster would want: how
-      many rows are at or past the question's threshold, how many cases ended the way the question
-      asks about.
+{COUNT_GUIDE}
   SAVE TURNS: adding rows and counting need no turn of their own. Any other action (search,
       fetch, text, find, rows, plan, final) may carry them:
       {{"action": "fetch", "urls": ["..."], "add_rows": [{{"table": "A", "rows": [...]}}], "count": [{{"table": "A", "where": [...]}}]}}
@@ -249,6 +268,31 @@ class BuildResult:
     actions: list[str] = field(default_factory=list)
 
 
+def _dated_urls(documents: dict, example: str, today: date) -> dict[str, str]:
+    """A bounded calendar expansion on the example site. Each URL needs a matching source date."""
+    template = str(documents["template"])
+    if (urlsplit(template).scheme not in ("https", "http") or host_of(template) != host_of(example)
+            or not all(token in template for token in ("YYYY", "MM", "DD"))):
+        raise ValueError("Use the example site and YYYY, MM and DD in the template.")
+    years, days = documents.get("years"), documents.get("days")
+    if (not isinstance(years, list) or len(years) != 2 or not all(type(y) is int for y in years)
+            or years[0] > years[1] or not isinstance(days, list) or not days
+            or (years[1] - years[0] + 1) * len(days) > MAX_SAME_FIELD_DOCUMENTS):
+        raise ValueError(f"Give two inclusive years and MM-DD days for at most {MAX_SAME_FIELD_DOCUMENTS} dates.")
+    result = {}
+    for year in range(years[0], years[1] + 1):
+        for day in days:
+            requested = date.fromisoformat(f"{year:04d}-{day}")
+            if requested > today:
+                raise ValueError(f"{requested} is after today.")
+            url = template.replace("YYYY", f"{year:04d}").replace("MM", f"{requested.month:02d}").replace(
+                "DD", f"{requested.day:02d}")
+            if host_of(url) != host_of(example):
+                raise ValueError("Only the path and query may contain dates.")
+            result[url] = requested.isoformat()
+    return result
+
+
 async def _same_field(action: dict, *, store: TableStore, pages: PageReader, client: httpx.AsyncClient,
                       today: date) -> str:
     """The "same_field" action: one field read by code from many editions of
@@ -264,7 +308,7 @@ async def _same_field(action: dict, *, store: TableStore, pages: PageReader, cli
                 f"{', '.join(table.columns)}.")
     example = action.get("example") if isinstance(action.get("example"), dict) else {}
     example_url = str(example.get("url") or "")
-    if example_url not in pages.texts:
+    if not pages.reuse(example_url):
         prelude = await pages.fetch(client, [example_url], [], today)
         if example_url not in pages.texts:
             return f"The example edition could not be read.\n{prelude}"
@@ -278,31 +322,61 @@ async def _same_field(action: dict, *, store: TableStore, pages: PageReader, cli
     wanted = min(room, MAX_SAME_FIELD_DOCUMENTS, loop.int_arg(documents, "max") or MAX_SAME_FIELD_DOCUMENTS)
     if wanted <= 0:
         return f"Table {table.id} is full ({MAX_ROWS} rows)."
-    urls = [str(u) for u in documents.get("urls") or [] if str(u).startswith("http")]
+    explicit = documents.get("urls") or []
+    if not isinstance(explicit, list) or any(not pages.allowed(str(u)) for u in explicit):
+        return 'Give "urls" as a list of permitted HTTP or HTTPS addresses.'
+    urls = list(dict.fromkeys(explicit))
+    if len(urls) > wanted:
+        return f"Requested {len(urls)} editions but only {wanted} rows available. Split the list or table."
     outside: list[str] = []
     listing = str(documents.get("from_page") or "")
-    if not urls and listing:
+    expected = {}
+    if documents.get("template"):
+        try:
+            expected = _dated_urls(documents, example_url, today)
+        except ValueError as exc:
+            return f"Invalid dates or template: {exc}"
+        if len(expected) > wanted:
+            return f"Requested {len(expected)} dates but only {wanted} rows available. Split the range or table."
+        urls = list(expected)
+    contains = str(documents.get("links_containing") or "").strip().lower()
+    hosts = {host_of(example_url)}
+    if listing:
+        hosts.add(host_of(listing))
+    if not urls and (listing or contains):
+        # Previously opened reports are often better candidates than the first
+        # links in an index (navigation, language selector, unrelated news).
+        known = list(pages.texts)
+        if pages.cache:
+            known.extend(pages.cache.pages)
+        urls = [u for u in known if contains and contains in u.lower() and pages.allowed(u)
+                and host_of(u) in hosts and u != listing]
+    if listing and not explicit and not expected:
+        pages.reuse(listing)
         if listing not in pages.sources:
             prelude = await pages.fetch(client, [listing], [], today)
-            if listing not in pages.sources:
+            if listing not in pages.sources and not urls:
                 return f"The page listing the editions could not be read.\n{prelude}"
-        contains = str(documents.get("links_containing") or "").lower()
-        suffix = "." + example_url.rsplit(".", 1)[-1].lower() if "." in example_url.rsplit("/", 1)[-1] else ""
-        links = page_links(listing, pages.sources[listing], {host_of(listing), host_of(example_url)})
+        path = urlsplit(example_url).path.lower()
+        suffix = next((s for s in DOCUMENT_SUFFIXES + DATA_SUFFIXES if path.endswith(s)), "")
+        links = page_links(listing, pages.sources.get(listing, ""), hosts)
         if suffix:
-            # Editions are files of the example's type. Every such link is
-            # tried, in the page's order: a filter on the name would drop an
+            # Prefer matching names but keep other files as fallbacks.
+            # A strict filter on the name would drop an
             # edition whose file was named differently -- on 2026-11-16 the
             # newest Mexico bulletin was "Informe_diario_12_11_2026.pdf" and
             # every earlier one "INFORME_DIARIO_SARAMPION_<date>.pdf". A file
             # that is not an edition is simply not read.
-            urls = [u for u in links if u.lower().split("?")[0].endswith(suffix)]
+            urls = [u for u in urls + links if urlsplit(u).path.lower().endswith(suffix)]
+            urls.sort(key=lambda u: contains not in u.lower())
             outside = [u for u in urls if contains and contains not in u.lower()]
         else:
-            urls = [u for u in links if contains in u.lower()] if contains else []
-    urls = list(dict.fromkeys([example_url] + urls))[:wanted]
-    outside = [u for u in outside if u in urls]
-    if len(urls) <= 1:
+            urls.extend(u for u in links if contains and contains in u.lower())
+    # A full list of requested URLs must not lose its last edition to the example.
+    if not expected and (not explicit or len(urls) < wanted):
+        urls = list(dict.fromkeys([example_url] + urls))[:wanted]
+    outside = [u for u in urls if u in outside]
+    if not urls or (urls == [example_url] and not expected and not explicit):
         return 'No other editions found: give "documents": {"from_page": "...", "links_containing": "..."} or "urls".'
 
     errors = await pages.read_quietly(client, urls)
@@ -315,6 +389,10 @@ async def _same_field(action: dict, *, store: TableStore, pages: PageReader, cli
         if reading.value is None or not reading.date:
             skipped.append(f"{url}: {reading.reason}")
             continue
+        if reading.date > today.isoformat() or (expected and reading.date != expected[url]):
+            skipped.append(f"{url}: source date {reading.date} disagrees with "
+                           + (f"requested {expected[url]}" if expected else f"cutoff {today}"))
+            continue
         rows.append({"values": {date_column: reading.date, value_column: reading.value},
                      "url": url, "quote": reading.quote, "_number": table_number(reading.value)})
     added = store.add_rows(table.id, [{k: v for k, v in r.items() if k != "_number"} for r in rows])
@@ -326,10 +404,13 @@ async def _same_field(action: dict, *, store: TableStore, pages: PageReader, cli
                          f"{after['values'][date_column]} {after['values'][value_column]}")
     lines = [f"same_field: {len(urls)} editions tried, {len(rows)} read by code, {len(skipped)} skipped.",
              f"Fetched by: {pages.methods_summary(urls) or 'none could be read'}.", added]
+    if ordered:
+        lines.append("Read before table checks (source date, value, URL):\n" + "\n".join(
+            f"{r['values'][date_column]}  {r['values'][value_column]}  {r['url']}" for r in ordered))
     if outside:
         read_outside = [u for u in outside if any(r["url"] == u for r in rows)]
         lines.append(f"{len(outside)} of the files tried do not contain {documents.get('links_containing')!r} "
-                     f"in their address (every file of the example's type on the page is tried); "
+                     f"in their address (fallbacks of the same file type); "
                      f"{len(read_outside)} of them read as editions: " + " ".join(read_outside[:5]))
     if skipped:
         lines.append("Skipped (read these yourself, or send same_field again with an example from one of "
@@ -338,7 +419,7 @@ async def _same_field(action: dict, *, store: TableStore, pages: PageReader, cli
     if falls:
         lines.append("The value FELL between these consecutive editions; check them before trusting the "
                      "table: " + "; ".join(falls[:10]))
-    return "\n".join(lines)
+    return pages.whole("\n".join(lines))
 
 
 def _as_list(value) -> list[dict]:
@@ -361,7 +442,7 @@ async def run(*, title: str, resolution_criteria: str = "", fine_print: str = ""
     source_ledger.set_source_context("History Builder", "main pass")
     pages = PageReader(None, engine=LABEL, max_pages=MAX_PAGES, max_paid_fetches=MAX_PAID_FETCHES,
                        title=title, resolution_criteria=resolution_criteria)
-    store = TableStore(pages.has_text, target_date)
+    store = TableStore(pages.has_text, target_date, word_counts=pages.word_counts)
     budget = search_service.SearchBudget(MAX_SEARCHES)
     system = _system_prompt(
         title=title, resolution_criteria=resolution_criteria, fine_print=fine_print, background=background,
@@ -374,10 +455,10 @@ async def run(*, title: str, resolution_criteria: str = "", fine_print: str = ""
         max_turns=MAX_TURNS, max_pages=MAX_PAGES, wall_seconds=WALL_SECONDS,
         tables=planned["tables"], queries=planned["queries"], set_up_by="the evidence plan")
     logger.info("[history-builder] %d turns, %d searches, %d pages, %d rows kept, %d rejected%s",
-                outcome.turns, budget.used, len(pages.fetched), store.row_count(), store.rejected,
+                outcome.turns, budget.used, len(pages.read_urls()), store.row_count(), store.rejected,
                 f"; stopped: {outcome.stopped}" if outcome.stopped else "")
     result = BuildResult(
-        turns=outcome.turns, searches=budget.used, pages=len(pages.fetched),
+        turns=outcome.turns, searches=budget.used, pages=len(pages.read_urls()),
         rows={t.id: len(t.rows) for t in store.tables.values()}, rejected=store.rejected,
         notes=len(store.notes), stopped=outcome.stopped, actions=outcome.actions)
     body = store.render()
@@ -387,7 +468,7 @@ async def run(*, title: str, resolution_criteria: str = "", fine_print: str = ""
                f"less complete than it intended." if outcome.final is None else "")
     result.section = (
         f"_A SoCLaaS model searched for pages holding past values or past cases and copied rows into "
-        f"the tables below ({budget.used} searches, {len(pages.fetched)} pages read). Code checked "
+        f"the tables below ({budget.used} searches, {result.pages} pages read). Code checked "
         f"every row: its source page was fetched in this run and the text the model quoted for the "
         f"row is on that page. Code did NOT check that the model read the row correctly or that a "
         f"table is complete. The counts are computed by code from the rows shown. Nothing here is a "
@@ -457,10 +538,10 @@ async def drive(*, system: str, store: TableStore, pages: PageReader, budget: se
                                      [str(c) for c in action.get("columns") or []], today)
 
         async def text(action: dict) -> str:
-            return await pages.text(client, str(action.get("url") or ""), loop.int_arg(action, "from"), today)
+            return await pages.read_action(client, action, today, loop.int_arg(action, "from"))
 
         async def find(action: dict) -> str:
-            return await pages.find(client, str(action.get("url") or ""), str(action.get("word") or ""), today)
+            return await pages.read_action(client, action, today)
 
         async def rows(action: dict) -> str:
             return pages.rows(str(action.get("table")), str(action.get("contains") or ""))
@@ -540,6 +621,8 @@ async def drive(*, system: str, store: TableStore, pages: PageReader, budget: se
             replies += 1
             line = (f"Left: {max_turns - replies} turns, {budget.left} searches, "
                     f"{max(0, max_pages - len(pages.fetched))} pages. So far: {store.status()}.")
+            if pages.api_seconds_left is not None:
+                line += f" API Caller time left across all requests: {loop.clock_text(pages.api_seconds_left)}."
             if track_items:
                 line += ("\n" + store.items_status() if store.items else
                          '\nList the separate facts your task asks for: {"action": "items", "items": ["..."]}.')
@@ -556,6 +639,9 @@ async def drive(*, system: str, store: TableStore, pages: PageReader, budget: se
         # searches, so the model's first turn starts with a fetch or a search
         # instead of planning. Without tables the first turn is the model's.
         parts = [opening_note.strip()] if opening_note.strip() else []
+        if pages.api_seconds_left is not None:
+            parts.append(f"All ask_api requests together have {loop.clock_text(pages.api_seconds_left)} "
+                         "of the overall time limit. Page reads do not invoke the API Caller automatically.")
         if track_items and items:
             parts.append(store.set_items(list(items)).replace("Items set:", "The items your task asks for "
                                                                "(tie each quote to one with \"item\"):"))
@@ -565,6 +651,9 @@ async def drive(*, system: str, store: TableStore, pages: PageReader, budget: se
                          f"to change one or add one; say why):\n{defined}")
         if queries and (tables or opening_note):
             parts.append(f"Searches already run for you:\n{await run_search(queries)}")
+        available = pages.available_pages(f"{pages.title} {opening_note} {tables or ''}")
+        if available:
+            parts.append(available)
         outcome = await loop.run(
             system=system,
             opening="\n\n".join(parts),
@@ -576,7 +665,8 @@ async def drive(*, system: str, store: TableStore, pages: PageReader, budget: se
                       **({"items": set_items} if track_items else {})},
             label=label, trace_stage=trace_stage, trace_name=trace_name,
             max_turns=max_turns, wall_seconds=wall_seconds,
-            meta=lambda: {"pages_fetched": len(pages.fetched), "searches": budget.used,
+            meta=lambda: {"pages_fetched": len(pages.fetched), "pages_read": len(pages.read_urls()),
+                          "searches": budget.used, "api_seconds_left": pages.api_seconds_left,
                           "rows": store.row_count(), "quotes": len(store.notes), "rejected": store.rejected},
             status_line=status_line, check_final=check_final if track_items else None)
     if outcome.final is not None:

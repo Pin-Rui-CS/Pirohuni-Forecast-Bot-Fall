@@ -51,6 +51,14 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 )
 
+# Some sites leave a request that claims to be a browser hanging and answer a
+# plain one at once: on 2027-01-01 FRED's fredgraph.csv never answered the
+# Chrome name above and came within seconds without it. A site found to do so
+# is added here for the rest of the run.
+PLAIN_AGENT = f"python-httpx/{httpx.__version__}"
+PLAIN_RETRY_SECONDS = 10
+_plain_agent_hosts = {"fred.stlouisfed.org"}
+
 # A ranked candidate that turns out to be a 165 MB graph export (seen on
 # s3.jazco.io while testing) must not be pulled into memory. Data files that
 # actually hold a tracker series are far smaller than this.
@@ -277,28 +285,47 @@ async def _fetch_text(
     Returns (body, content_type). Streaming rather than ``client.get`` because a
     ranked candidate on s3.jazco.io turned out to be a 165 MB graph export.
     """
+    host = (urlsplit(url).hostname or "").lower()
+    plain = {**(headers or {}), "User-Agent": PLAIN_AGENT}
+    if host in _plain_agent_hosts:
+        return (await _stream_text(client, url, max_bytes, plain))[0]
+    fetched, hung = await _stream_text(client, url, max_bytes, headers)
+    if hung:
+        fetched, _ = await _stream_text(client, url, max_bytes, plain, timeout=PLAIN_RETRY_SECONDS)
+        if fetched is not None:
+            _plain_agent_hosts.add(host)
+            logger.info("%s answers only without a browser name; using a plain one from now on", host)
+    return fetched
+
+
+async def _stream_text(client: httpx.AsyncClient, url: str, max_bytes: int, headers: dict[str, str] | None,
+                       **options) -> tuple[tuple[str, str] | None, bool]:
+    """((body, content type) or None, whether the site connected but never answered)."""
     try:
-        async with client.stream("GET", url, headers=headers) as response:
+        async with client.stream("GET", url, headers=headers, **options) as response:
             content_type = response.headers.get("content-type", "").split(";")[0].strip()
             if response.status_code >= 400:
-                return None
+                return None, False
             declared = response.headers.get("content-length")
             if declared and declared.isdigit() and int(declared) > max_bytes:
                 logger.debug("Skipping %s: content-length %s exceeds cap", url, declared)
-                return None
+                return None, False
             chunks: list[bytes] = []
             total = 0
             async for chunk in response.aiter_bytes():
                 total += len(chunk)
                 if total > max_bytes:
                     logger.debug("Skipping %s: body exceeded %d bytes", url, max_bytes)
-                    return None
+                    return None, False
                 chunks.append(chunk)
         body = b"".join(chunks).decode(response.encoding or "utf-8", errors="replace")
-        return body, content_type
+        return (body, content_type), False
+    except httpx.ReadTimeout as exc:
+        logger.debug("No answer from %s: %s", url, exc)
+        return None, True
     except Exception as exc:
         logger.debug("Fetch failed for %s: %s", url, exc)
-        return None
+        return None, False
 
 
 # ---------------------------------------------------------------------------

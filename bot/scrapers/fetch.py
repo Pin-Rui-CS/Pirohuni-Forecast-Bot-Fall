@@ -186,6 +186,9 @@ class FetchPolicy:
     # Keep the page's raw HTML (script blocks included) for the embedded-data
     # reader, so it need not download the page a second time.
     raw_html: bool = False
+    # PageReader agents can request the API Caller explicitly. Direct API
+    # addresses still use the ordinary authenticated download in either mode.
+    auto_api_caller: bool = True
 
 
 def search_policy() -> FetchPolicy:
@@ -278,7 +281,8 @@ ENGINE_API_CALLER = "api-caller"
 _GONE = (404, 410)
 
 
-async def _api_step(url: str, query: str, engines_tried: list[str], errors: list[str]) -> FetchedPage | None:
+async def _api_step(url: str, query: str, engines_tried: list[str], errors: list[str], *,
+                    auto_api_caller: bool = True) -> FetchedPage | None:
     """The page from a known API, or None to go on with the scrape rungs.
 
     A request to a known API is read with the bot's key; a 404 / 410 from the
@@ -306,6 +310,8 @@ async def _api_step(url: str, query: str, engines_tried: list[str], errors: list
             return FetchedPage(url, True, ENGINE_API, content=text)
         engines_tried.append(ENGINE_API)
         errors.append(f"{ENGINE_API}: HTTP {status}")
+        return None
+    if not auto_api_caller:
         return None
     api = site_api_for(url)
     if api is None:
@@ -433,7 +439,7 @@ async def _fetch_page(url: str, policy: FetchPolicy, *, query: str = "") -> Fetc
         if page is not None:
             return page          # read, or a PDF the reader could not read
         # 1b. API step.
-        page = await _api_step(url, query, engines_tried, errors)
+        page = await _api_step(url, query, engines_tried, errors, auto_api_caller=policy.auto_api_caller)
         if page is not None:
             return page
 

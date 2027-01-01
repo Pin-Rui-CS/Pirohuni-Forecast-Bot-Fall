@@ -29,6 +29,7 @@ way to query an API.
 """
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 import json
 import logging
@@ -367,7 +368,7 @@ Rules:
 - {MAX_TURNS} turns at most."""
 
 
-async def ask(request: ApiAsk) -> ApiAnswer:
+async def ask(request: ApiAsk, *, deadline: float | None = None) -> ApiAnswer:
     """Ask one API for one thing. Never raises for an API's failure: the answer
     says "not available" and why."""
     known = find_known_api(request.api)
@@ -460,11 +461,14 @@ async def ask(request: ApiAsk) -> ApiAnswer:
                             "that shows each number (its count line counts), or take the number out of the note.")
             return ""
 
+        wall_seconds = WALL_SECONDS
+        if deadline is not None:
+            wall_seconds = min(wall_seconds, max(0.0, deadline - asyncio.get_running_loop().time()))
         outcome = await loop.run(
             system=_system_prompt(run, docs), handlers={"docs": docs_action, "read": read_action,
                                                         "call": call_action},
             label=LABEL, trace_stage="api_caller", trace_name=f"API Caller ({run.name})",
-            max_turns=MAX_TURNS, wall_seconds=WALL_SECONDS, check_final=check_final,
+            max_turns=MAX_TURNS, wall_seconds=wall_seconds, check_final=check_final,
             meta=lambda: {"api": run.name, "calls": run.calls, "asked_by": request.asked_by})
     return _answer(run, outcome)
 

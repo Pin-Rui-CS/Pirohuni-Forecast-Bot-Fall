@@ -3,7 +3,8 @@
 The model proposes; this module decides what is kept:
 
   - a row is kept only if its source page was fetched in this run, its quote
-    is on that page, and the quote holds at least one of the row's values;
+    is on that page, and the quote holds at least one of the row's values.
+    A document word count needs both a quoted identifier and a matching count;
   - two rows with the same first column and different values are both kept
     and marked as a conflict, and left out of every count;
   - the counts and summary lines are computed here, never by the model.
@@ -30,12 +31,27 @@ MAX_NOTES = 8
 MIN_NOTE_QUOTE_CHARS = 25
 MAX_NOTE_QUOTE_CHARS = 600
 MIN_QUOTE_CHARS = 4
+_ORDER_OPS = (">=", "<=", ">", "<")
 _OPS = (">=", "<=", "!=", "==", ">", "<", "contains")
 _DATE_KEY = re.compile(r"\d{4}(-\d{2}(-\d{2})?)?")
 
 
 def _clean(value) -> str:
     return " ".join(str(value if value is not None else "").split())
+
+
+def _identifies_document(key: str, quote: str) -> bool:
+    """Also recognise an ISO meeting date in a heading like 'January 17 and 18, 2023'."""
+    if len(key) >= 2 and key.casefold() in quote.casefold():
+        return True
+    try:
+        day = date.fromisoformat(key)
+    except ValueError:
+        return False
+    month = ("January February March April May June July August September October November December"
+             .split()[day.month - 1])
+    return bool(re.search(rf"\b{month}\s+(?:\d{{1,2}}\s*(?:and|[-–])\s*)?0?{day.day},?\s+{day.year}\b",
+                          quote, re.IGNORECASE))
 
 
 def _loose(text: str) -> str:
@@ -106,6 +122,7 @@ class Row:
     conflict: bool = False
     # Other pages that gave the same row (same values, to rounding).
     also: list[str] = field(default_factory=list)
+    counted_word: str = ""
 
     def agrees_with(self, values: dict[str, str]) -> bool:
         return not any(_cells_disagree(self.values.get(c, ""), v) for c, v in values.items())
@@ -132,9 +149,31 @@ class HistoryTable:
     defined_by: str = "the research model"
 
     def count_line(self, conditions: list[tuple[str, str, str]]) -> str:
-        rows = self.clean_rows()
-        matched = sum(1 for r in rows if all(_holds(r.values.get(c, ""), op, v) for c, op, v in conditions))
-        return " and ".join(f"{c} {op} {v}" for c, op, v in conditions) + f": {matched} of {len(rows)} rows"
+        """How many rows meet every condition, and out of which rows.
+
+        A row whose cell does not say whether it meets a condition (blank, "n/a",
+        no readable number) is left out of both figures and reported: until
+        2027-01-01 it stayed in the "of N rows", and a text cell was compared
+        with a number alphabetically, so "Not available" was > 1,000. With
+        several conditions the count is also given out of the rows meeting the
+        others: "Christmas rows at or under 20%" read 2 of 37, the 37 including
+        the 11 December rows; it is 2 of 18."""
+        names = [f"{c} {op} {v}".rstrip() for c, op, v in conditions]
+        tested = [[_holds(r.values.get(c, ""), op, v) for c, op, v in conditions] for r in self.clean_rows()]
+        matched = sum(all(row) for row in tested)
+        # One condition known to fail settles a row, whatever its other cells say.
+        settled = [row for row in tested if all(row) or False in row]
+        line = f"{' and '.join(names)}: {matched} of {len(settled)} rows"
+        if len(conditions) > 1:
+            for i, name in enumerate(names):
+                others = " and ".join(n for j, n in enumerate(names) if j != i)
+                base = sum(1 for row in settled if all(x for j, x in enumerate(row) if j != i))
+                line += f"; {matched} of the {base} where {others}"
+        left_out = len(tested) - len(settled)
+        if left_out:
+            line += (f" ({left_out} more row{'s' if left_out > 1 else ''} left out: the value is missing "
+                     "or cannot be read for this comparison)")
+        return line
 
     @property
     def key(self) -> str:
@@ -153,9 +192,11 @@ class HistoryTable:
 
 class TableStore:
     def __init__(self, has_text: Callable[[str, str], bool], target_date: str = "", *,
+                 word_counts: dict[tuple[str, str], tuple[int, str]] | None = None,
                  max_notes: int = MAX_NOTES, notes_heading: str = "Also noted while reading"):
         # has_text(url, quote): is the quote on that page, as fetched this run?
         self._has_text = has_text
+        self._word_counts = word_counts if word_counts is not None else {}
         # The question's resolution date, for the "change over the days left" line.
         try:
             self.target = date.fromisoformat(str(target_date or "")[:10])
@@ -239,7 +280,12 @@ class TableStore:
             values = {c: _clean(raw["values"].get(c)) for c in table.columns}
             url, quote = str(raw.get("url") or "").strip(), " ".join(str(raw.get("quote") or "").split())
             label = f"row {index} ({values.get(table.key) or '?'})"
-            reason = self._reject_reason(values, table, url, quote)
+            word = ""
+            if len(table.columns) == 2 and table.columns[1].casefold().endswith("_count"):
+                candidate = table.columns[1][:-6].casefold()
+                if (url, candidate) in self._word_counts:
+                    word = candidate
+            reason = self._reject_reason(values, table, url, quote, word)
             if reason:
                 self.rejected += 1
                 problems.append(f"{label}: REJECTED -- {reason}")
@@ -265,7 +311,7 @@ class TableStore:
             # rows from one page are two different cases that share a first
             # column (two votes on one day): both stay, unmarked.
             clash = [r for r in same_key if r.url != url]
-            row = Row(values=values, url=url, quote=quote, conflict=bool(clash))
+            row = Row(values=values, url=url, quote=quote, conflict=bool(clash), counted_word=word)
             for other in clash:
                 other.conflict = True
             table.rows.append(row)
@@ -276,7 +322,8 @@ class TableStore:
         head = f"Table {table.id}: {added} row(s) added, {len(table.rows)} of {MAX_ROWS} used."
         return head + ("\n" + "\n".join(problems) if problems else "")
 
-    def _reject_reason(self, values: dict[str, str], table: HistoryTable, url: str, quote: str) -> str:
+    def _reject_reason(self, values: dict[str, str], table: HistoryTable, url: str, quote: str,
+                       counted_word: str = "") -> str:
         if not values.get(table.key):
             return f"no value for the first column ({table.key})"
         if sum(1 for v in values.values() if v) < 2:
@@ -286,6 +333,13 @@ class TableStore:
         if not self._has_text(url, quote):
             return ("the quote was not found on that page as fetched in this run -- copy it exactly "
                     "from a tool result for that page, or fetch the page first")
+        if counted_word:
+            expected, heading = self._word_counts[url, counted_word]
+            if values[table.columns[1]] != str(expected):
+                return f"code counted {expected} standalone occurrences of {counted_word!r} in this page"
+            if not any(_identifies_document(values[table.key], part) for part in (quote, heading)):
+                return "quote the heading containing the date or label of this document"
+            return ""
         loose_quote = _loose(quote)
         present = [v for v in values.values() if v and _loose(v) in loose_quote]
         if not any(len(v) >= 2 for v in present) and not (present and all(len(v) < 2 for v in values.values() if v)):
@@ -305,6 +359,8 @@ class TableStore:
                 return f"No column {column!r} in table {table.id}; columns: {', '.join(table.columns)}."
             if op not in _OPS:
                 return f"Unknown op {op!r}; use one of: {', '.join(_OPS)}."
+            if op in _ORDER_OPS and number(value) is None and not _DATE_KEY.fullmatch(value):
+                return f"{op} needs a number or a date (YYYY, YYYY-MM or YYYY-MM-DD), not {value!r}."
             conditions.append((column, op, value))
         if not conditions:
             return 'Give "where": [{"column": ..., "op": ..., "value": ...}].'
@@ -503,6 +559,8 @@ class TableStore:
             lines.append("|" + " --- |" * (len(table.columns) + 1))
             for row in table.ordered():
                 refs = "".join(f"[{sources.setdefault(url, len(sources) + 1)}]" for url in (row.url, *row.also))
+                if row.counted_word:
+                    refs += f" (code counted standalone '{row.counted_word}' in visible text)"
                 cells = [row.values.get(c, "").replace("|", "/") or "-" for c in table.columns]
                 lines.append("| " + " | ".join(cells) + f" | {refs}" + (" CONFLICT" if row.conflict else "") + " |")
             lines.append("")
@@ -549,14 +607,35 @@ def _item_number(value, count: int) -> int:
     return n if 1 <= n <= count else 0
 
 
-def _holds(cell: str, op: str, value: str) -> bool:
+# A cell that says the value was not found, rather than giving one.
+_MISSING = {"", "-", "\u2013", "\u2014", "n/a", "na", "n.a.", "not available", "not found", "not reported",
+            "not stated", "unknown", "missing", "tbd"}
+
+
+def _holds(cell: str, op: str, value: str) -> bool | None:
+    """Does the cell meet the condition? None when it does not say."""
+    cell, value = cell.strip().lower(), value.strip().lower()
+    if value in _MISSING and op in ("==", "!="):
+        # Asks whether anything was recorded ("!= ''", "== n/a").
+        return (cell in _MISSING) == (op == "==")
+    if op == "contains" and value and value in cell:
+        return True
+    if cell in _MISSING:
+        return None
     if op == "contains":
-        return value.lower() in cell.lower()
+        return value in cell
     a, b = number(cell), number(value)
-    if a is None or b is None:
-        if not cell:
-            return False
-        a, b = cell.lower(), value.lower()
+    if (_DATE_KEY.fullmatch(cell) and _DATE_KEY.fullmatch(value) and len(cell) != len(value)
+            and max(len(cell), len(value)) > 4):
+        # Compared to the coarser date's precision: 2017-09-24 is in 2017. A
+        # cell holding only the year cannot be placed inside that year.
+        a, b = cell[:len(value)], value[:len(cell)]
+        if len(cell) < len(value) and a == b:
+            return None
+    elif a is None or b is None:
+        if b is not None or (op in _ORDER_OPS and not (_DATE_KEY.fullmatch(cell) and _DATE_KEY.fullmatch(value))):
+            return None
+        a, b = cell, value
     return {">=": a >= b, "<=": a <= b, ">": a > b, "<": a < b, "==": a == b, "!=": a != b}[op]
 
 

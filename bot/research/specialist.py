@@ -47,6 +47,7 @@ MAX_SEARCHES = int(os.getenv("SPECIALIST_MAX_SEARCHES", "4"))
 MAX_PAID_FETCHES = int(os.getenv("SPECIALIST_MAX_PAID_FETCHES", "3"))
 MAX_QUOTES = 20
 WALL_SECONDS = float(os.getenv("SPECIALIST_TIMEOUT_SECONDS", "1800"))
+API_BUDGET_SECONDS = float(os.getenv("SPECIALIST_API_BUDGET_SECONDS", "300"))
 
 
 def enabled() -> bool:
@@ -157,9 +158,12 @@ Reply with exactly ONE JSON object per turn, nothing else. Actions:
 {actions_guide(MAX_PAGES)}
   {{"action": "plan", "tables": [{{"id": "A", "title": "...", "row_is": "one ...", "columns": ["..."], "reason": "..."}}]}}
       define or change a table (say why in "reason"; the change is recorded).
+{history_builder.SAME_FIELD_GUIDE}
   {{"action": "add_rows", "table": "A", "rows": [{{"values": {{"column": "value"}}, "url": "...", "quote": "..."}}]}}
+{history_builder.COUNT_GUIDE}
   {{"action": "add_quotes", "quotes": [{{"url": "...", "quote": "..."}}]}}
-  Any action may carry "add_rows": [{{"table": "A", "rows": [...]}}] and "quotes": [...] to save a turn.
+  Any action may carry "add_rows": [{{"table": "A", "rows": [...]}}], "count": [{{"table": "A", "where": [...]}}]
+      and "quotes": [...] to save a turn.
   {{"action": "final", "coverage": {{"A": {{"complete": false, "text": "..."}}}}, "not_found": {{"<item number>": "what you tried"}}, "could_not_find": "..."}}
       ends the work: what the table covers, each item you could not find and what you tried, and
       anything else you looked for and did not get.
@@ -177,8 +181,8 @@ async def run(task: Task, *, title: str, resolution_criteria: str = "", fine_pri
     today = today or date.today()
     source_ledger.set_source_context(f"{SECTION_PREFIX} ({task.kind})", "artifact retry")
     pages = PageReader(None, engine=LABEL, max_pages=MAX_PAGES, max_paid_fetches=MAX_PAID_FETCHES,
-                       title=title, resolution_criteria=resolution_criteria)
-    store = TableStore(pages.has_text, target_date, max_notes=MAX_QUOTES,
+                       title=title, resolution_criteria=resolution_criteria, api_budget_seconds=API_BUDGET_SECONDS)
+    store = TableStore(pages.has_text, target_date, max_notes=MAX_QUOTES, word_counts=pages.word_counts,
                        notes_heading="Quotes found" if task.kind == "quotes" else "Also noted while reading")
     budget = search_service.SearchBudget(MAX_SEARCHES)
     tables = ([{"id": "A", "title": task.task, "row_is": task.row_is, "columns": list(task.columns),
@@ -194,7 +198,7 @@ async def run(task: Task, *, title: str, resolution_criteria: str = "", fine_pri
         opening_note=f"Your task: {task.task}", items=list(task.items), track_items=task.kind == "quotes",
         judge=lambda item, passages: answer_check.judge(item, passages, task=task.task, today=today.isoformat()))
     logger.info("[specialist] %s (%s): %d turns, %d searches, %d pages, %d rows, %d quotes, %d rejected%s",
-                task.short(), task.kind, outcome.turns, budget.used, len(pages.fetched), store.row_count(),
+                task.short(), task.kind, outcome.turns, budget.used, len(pages.read_urls()), store.row_count(),
                 len(store.notes), store.rejected, f"; stopped: {outcome.stopped}" if outcome.stopped else "")
     body = store.render()
     if not body:
@@ -206,6 +210,6 @@ async def run(task: Task, *, title: str, resolution_criteria: str = "", fine_pri
                if store.item_checks else "")
     return (f"_The artifact check, after reading all the research, sent a SoCLaaS agent to find one thing it "
             f"still lacked: \"{task.task}\". The agent {what} from pages it fetched in this run "
-            f"({budget.used} searches, {len(pages.fetched)} pages read). Code found every row's quote and "
+            f"({budget.used} searches, {len(pages.read_urls())} pages read). Code found every row's quote and "
             f"every quote on its page. Code did NOT check that the agent read a row correctly or that the "
             f"finds are complete.{checked} Nothing here is a forecast.{stopped}_\n\n{body}")
